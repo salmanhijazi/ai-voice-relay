@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from voicerelay.engine import State
 
-APP_USER_MODEL_ID = "AIVoiceRelay.App"
+APP_USER_MODEL_ID = "AIVoiceRelay.App"  # also set on the installer's shortcuts (installer.iss)
 
 _STATE_COLORS: dict[State, tuple[int, int, int]] = {
     State.READY: (84, 110, 122),

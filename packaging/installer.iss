@@ -50,8 +50,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+; AppUserModelID must match APP_USER_MODEL_ID in icons.py, so Windows treats the
+; shortcut and the running app as one app (Start search, taskbar pinning, grouping).
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "AIVoiceRelay.App"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "AIVoiceRelay.App"; Tasks: desktopicon
 
 [Registry]
 ; The same value AI Voice Relay's own "Start when Windows starts" checkbox uses (see autostart.py).
