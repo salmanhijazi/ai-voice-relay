@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-voice-relay"
+dynamic = ["version"]  # single source of truth: voicerelay.__version__
+description = "Global hotkeys that start, stop and send dictation in Claude, Codex and other desktop apps."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["voice", "dictation", "hotkey", "claude", "codex", "accessibility", "productivity"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: Microsoft :: Windows",
+  "Development Status :: 3 - Alpha",
+  "Environment :: Win32 (MS Windows)",
+  "Topic :: Desktop Environment",
+]
+dependencies = [
+  "pynput>=1.7.6",
+  "pystray>=0.19",
+  "Pillow>=9",
+  "psutil>=5.9",
+  "pywin32>=306; sys_platform == 'win32'",
+  "uiautomation>=2.0.18; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "ruff>=0.6"]
+build = ["pyinstaller>=6.6"]
+
+[project.urls]
+Homepage = "https://github.com/salmanhijazi/ai-voice-relay"
+Issues = "https://github.com/salmanhijazi/ai-voice-relay/issues"
+
+[project.scripts]
+ai-voice-relay = "voicerelay.app:main"
+
+[project.gui-scripts]
+ai-voice-relayw = "voicerelay.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "voicerelay.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, pyupgrade, bugbear, simplify, naming
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "N"]
+ignore = [
+  "SIM105",  # try/except/pass reads more plainly than contextlib.suppress for best-effort calls
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["N802"]

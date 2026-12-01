@@ -1,0 +1,141 @@
+﻿# AI Voice Relay
+
+[![CI](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/salmanhijazi/ai-voice-relay)](https://github.com/salmanhijazi/ai-voice-relay/releases/latest)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#install)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+**Talk to Claude, Codex or any other desktop AI app without switching to it.**
+
+Press a global hotkey, and AI Voice Relay turns on the app's own dictation. Keep working in other windows while you talk. Press the hotkey again, and AI Voice Relay stops the mic and sends the message, and you never leave the window you were in.
+
+```
+Ctrl+Alt+1  ->  Claude's mic turns on   (you stay where you are, keep talking)
+Ctrl+Alt+1  ->  Claude's mic turns off, message is sent
+```
+
+- **No Alt-Tab.** AI Voice Relay brings the app forward for a split second, presses its keys and puts you back.
+- **Uses the app's own speech recognition.** You get the same languages and accuracy as clicking the mic yourself.
+- **Any number of apps.** Add a "platform" for each app, with its own hotkey and mic shortcut.
+- **Tiny and local.** No account, no network calls, no audio processing of its own. AI Voice Relay only presses keys.
+
+> Status: early (v0.1), **Windows 10 and 11 only**. macOS support is planned; see the roadmap.
+
+## How it works
+
+For each press of a platform's hotkey, AI Voice Relay:
+
+1. Finds the app's window by its process name and brings it to the front.
+2. For apps it knows, such as Claude, focuses the chat box through Windows UI Automation.
+3. Presses the app's mic shortcut (e.g. `Ctrl+D` in Claude). On the second press, it also presses the send key.
+4. Switches back to the window you were using. If the app was minimized, it's minimized again.
+
+This all happens in roughly 100 to 250 ms, usually while you're still holding the hotkey, so you can start talking right away.
+
+The tray icon shows the state at a glance, and short beeps confirm each start and send:
+
+<p align="center"><img src="docs/images/tray-states.png" alt="Tray icon states: blue-grey when ready, red while dictating, crossed out when paused" width="420"></p>
+
+## Install
+
+Download the latest release from the [Releases page](https://github.com/salmanhijazi/ai-voice-relay/releases):
+
+- **`AIVoiceRelay-x.y.z-setup.exe`** installs AI Voice Relay for your user account, with no admin rights needed. It adds a Start menu entry and offers to start AI Voice Relay with Windows.
+- **`AIVoiceRelay-x.y.z-portable.zip`** needs no installation: unzip it anywhere and run `AIVoiceRelay.exe`.
+
+AI Voice Relay then appears in the system tray. Right-click its icon for Settings.
+
+> **"Windows protected your PC"?** Releases aren't code-signed yet, so Windows SmartScreen warns about them. Click **More info**, then **Run anyway**. Future releases are planned to be signed through the SignPath Foundation (see [Code signing policy](#code-signing-policy)). You can also read the source and build it yourself (see below).
+
+Every release is built from this repository's source by [GitHub Actions](.github/workflows/release.yml), never on a personal machine.
+
+### Run from source
+
+Requires Python 3.10+.
+
+```powershell
+git clone https://github.com/salmanhijazi/ai-voice-relay.git
+cd ai-voice-relay
+py -m venv .venv
+.\.venv\Scripts\pip install -e .
+.\.venv\Scripts\ai-voice-relayw
+```
+
+Use `ai-voice-relay` instead of `ai-voice-relayw` to see the log in a console.
+
+## Setup
+
+Right-click the tray icon, then choose **Settings**.
+
+<p align="center"><img src="docs/images/settings.png" alt="The Settings window, showing the Claude platform with its hotkey, mic shortcut and send key" width="640"></p>
+
+Each platform has:
+
+| Setting | Example (Claude) | Meaning |
+|---|---|---|
+| App | `claude` | Process name of the app. **Refresh** lists running apps. |
+| Your hotkey | Ctrl + Alt + 1 | Click the field and press your keys. Press once to start dictating, again to send. |
+| App's mic shortcut | Ctrl + D | The shortcut the app itself uses to toggle its microphone. |
+| Send with | Enter | The key that sends a message in that app, or "Don't send" to only stop the mic. |
+| Afterwards | Switch back to my previous window | Or minimize the app, or leave it in front. A minimized app is always minimized again. |
+
+**Test** brings the app forward and focuses its text box without pressing anything, and leaves it in front so you can check where the cursor is.
+
+For known apps, AI Voice Relay also focuses the chat box before pressing the mic shortcut (see `TEXT_BOX_PRESETS` in `config.py`). Two advanced options exist only in `config.json`: `window_title`, to pick one of several windows of the same app, and `input_name`, to set the accessible name of the text box to focus.
+
+General settings:
+
+- **Cancel hotkey** (`<ctrl>+<alt>+x`): stops the mic without sending. The text stays in the app's box.
+- **Step delay**: the pause between AI Voice Relay's steps. Raise it if an app misses keys.
+- **Sound cues**: turn the beeps on or off.
+- **Start AI Voice Relay when Windows starts**.
+
+Settings are stored in `%APPDATA%\AI Voice Relay\config.json`, and the log in `%APPDATA%\AI Voice Relay\voicerelay.log`. If you edit `config.json` by hand, key combinations use [pynput's format](https://pynput.readthedocs.io/en/latest/keyboard.html#global-hotkeys): modifiers and special keys in angle brackets (`<ctrl>`, `<alt>`, `<shift>`, `<f9>`, `<space>`, `<enter>`), letters and digits as-is, joined with `+`, for example `<ctrl>+<alt>+1`.
+
+### Finding an app's settings
+
+- **Process name:** pick it from the list in Settings, or run `ai-voice-relay --list-apps` while the app is open.
+- **Mic shortcut:** check the app's keyboard-shortcut list or the tooltip on its mic button.
+
+## Known limitations
+
+- **The app must be open.** Its window can be behind others or minimized, but it can't be closed to the tray.
+- **AI Voice Relay tracks mic state itself.** If you also toggle the mic by hand, press the hotkey once more (or the cancel hotkey) to get back in sync.
+- **Speech goes through the app.** Speech recognition, and its privacy terms, are the app's, not AI Voice Relay's.
+- **Focus switches briefly.** Windows doesn't let one app press keys in another app's background window, so the target app comes forward for a fraction of a second.
+- **One copy at a time.** Starting AI Voice Relay while it's already running does nothing; look for its icon in the tray.
+
+## Roadmap
+
+Ideas welcome, as issues or PRs:
+
+- [ ] Spoken triggers ("start Claude" / "send Claude") through a small offline keyword spotter
+- [ ] Pick the chat or session by name ("send to marketing")
+- [ ] Optional fully offline mode with a local Whisper model
+- [ ] Ready-made presets for popular apps (Claude, Codex, ChatGPT, Cursor, ...)
+- [ ] macOS support (a starting point is in `backends/macos.py`; it needs a Mac to finish and test)
+- [ ] Code-signed releases (in progress, see below) and winget packaging
+- [ ] Possibly a Rust + Tauri port for a smaller download
+
+## Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+AI Voice Relay itself makes no network connections and doesn't record or process audio. It only presses keys in the apps you configure. Your speech is handled by those apps' own dictation features and is subject to their privacy policies. The local log file contains hotkey events and timings, not what you said.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). *(Application in progress: releases are unsigned until it's approved.)*
+
+- **Committers and reviewers:** [@salmanhijazi](https://github.com/salmanhijazi)
+- **Approvers:** [@salmanhijazi](https://github.com/salmanhijazi)
+
+Only builds produced by this repository's [release workflow](.github/workflows/release.yml) from tagged source code are signed, and every release is approved manually. Changes from contributors other than committers are reviewed before merging.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports with your log file (`%APPDATA%\AI Voice Relay\voicerelay.log`) and the app you were targeting are especially helpful.
+
+## License
+
+[MIT](LICENSE)
