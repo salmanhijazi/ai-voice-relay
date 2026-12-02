@@ -20,7 +20,7 @@ Ctrl+Alt+1  ->  Claude's mic turns off, message is sent
 - **Any number of apps.** Add a "platform" for each app, with its own hotkey and mic shortcut.
 - **Tiny and local.** No account, no network calls, no audio processing of its own. AI Voice Relay only presses keys.
 
-> Status: early (v0.1), **Windows 10 and 11**. **[macOS is coming](#macos)**; releases are Windows-only for now.
+> Status: early (v0.2), **Windows 10 and 11**. **[macOS is coming](#macos)**; releases are Windows-only for now.
 
 ## How it works
 
