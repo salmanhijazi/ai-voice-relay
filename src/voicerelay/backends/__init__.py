@@ -35,6 +35,14 @@ class Backend(Protocol):
         """
         ...
 
+    def is_recording(self, platform: Platform) -> bool | None:
+        """Whether the app's mic is on right now, or None if that can't be told.
+
+        Called on every hotkey press and about once a second while dictating, so
+        it must be quick. Must not raise for an app that isn't open: return None.
+        """
+        ...
+
     def warm(self, platform: Platform) -> None:
         """Do slow one-time preparation, so the first real press is fast. Optional work."""
         ...

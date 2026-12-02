@@ -54,6 +54,9 @@ class MacBackend:
         )
         return [(name.strip(), name.strip()) for name in names.split(",") if name.strip()]
 
+    def is_recording(self, platform: Platform) -> bool | None:
+        return None  # unknown: the engine relies on its own record of what it pressed
+
     def warm(self, platform: Platform) -> None:
         pass  # nothing to prepare
 

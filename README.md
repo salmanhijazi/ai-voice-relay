@@ -3,6 +3,7 @@
 [![CI](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/salmanhijazi/ai-voice-relay)](https://github.com/salmanhijazi/ai-voice-relay/releases/latest)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#install)
+[![macOS: in development](https://img.shields.io/badge/macOS-in%20development-lightgrey)](#macos)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Talk to Claude, Codex or any other desktop AI app without switching to it.**
@@ -19,7 +20,7 @@ Ctrl+Alt+1  ->  Claude's mic turns off, message is sent
 - **Any number of apps.** Add a "platform" for each app, with its own hotkey and mic shortcut.
 - **Tiny and local.** No account, no network calls, no audio processing of its own. AI Voice Relay only presses keys.
 
-> Status: early (v0.1), **Windows 10 and 11 only**. macOS support is planned; see the roadmap.
+> Status: early (v0.1), **Windows 10 and 11**. **macOS is in development** and will ship from the same [Releases page](#macos).
 
 ## How it works
 
@@ -29,6 +30,8 @@ For each press of a platform's hotkey, AI Voice Relay:
 2. For apps it knows, such as Claude, focuses the chat box through Windows UI Automation.
 3. Presses the app's mic shortcut (e.g. `Ctrl+D` in Claude). On the second press, it also presses the send key.
 4. Switches back to the window you were using. If the app was minimized, it's minimized again.
+
+For apps it knows, such as Claude, AI Voice Relay also reads whether the app's mic is really on. If you started dictation in the app yourself, the hotkey stops and sends it; if you stop the mic in the app, the tray icon goes back to ready.
 
 This all happens in roughly 100 to 250 ms, usually while you're still holding the hotkey, so you can start talking right away.
 
@@ -48,6 +51,10 @@ AI Voice Relay then appears in the system tray. Right-click its icon for Setting
 > **"Windows protected your PC"?** Releases aren't code-signed yet, so Windows SmartScreen warns about them. Click **More info**, then **Run anyway**. Future releases are planned to be signed through the SignPath Foundation (see [Code signing policy](#code-signing-policy)). You can also read the source and build it yourself (see below).
 
 Every release is built from this repository's source by [GitHub Actions](.github/workflows/release.yml), never on a personal machine.
+
+### macOS
+
+macOS support is in development by the maintainer. When it's ready, each release will include a macOS download (`AIVoiceRelay-x.y.z-macos.dmg`) next to the Windows files, built from the same code. To hear when it lands, click **Watch → Custom → Releases** at the top of this page. If you'd like to help, please comment on or open an issue first, so we don't build it twice.
 
 ### Run from source
 
@@ -74,23 +81,25 @@ Each platform has:
 | Setting | Example (Claude) | Meaning |
 |---|---|---|
 | App | `claude` | Process name of the app. **Refresh** lists running apps. |
-| Your hotkey | Ctrl + Alt + 1 | Click the field and press your keys. Press once to start dictating, again to send. |
+| Your hotkey | Ctrl + Alt + 1 | Click the field and press your keys, or a mouse button (see below). Press once to start dictating, again to send. |
 | App's mic shortcut | Ctrl + D | The shortcut the app itself uses to toggle its microphone. |
 | Send with | Enter | The key that sends a message in that app, or "Don't send" to only stop the mic. |
 | Afterwards | Switch back to my previous window | Or minimize the app, or leave it in front. A minimized app is always minimized again. |
 
 **Test** brings the app forward and focuses its text box without pressing anything, and leaves it in front so you can check where the cursor is.
 
-For known apps, AI Voice Relay also focuses the chat box before pressing the mic shortcut (see `TEXT_BOX_PRESETS` in `config.py`). Two advanced options exist only in `config.json`: `window_title`, to pick one of several windows of the same app, and `input_name`, to set the accessible name of the text box to focus.
+For known apps, AI Voice Relay also focuses the chat box before pressing the mic shortcut and reads the state of the app's mic button (see `TEXT_BOX_PRESETS` and `MIC_BUTTON_PRESETS` in `config.py`). Two advanced options exist only in `config.json`: `window_title`, to pick one of several windows of the same app, and `input_name`, to set the accessible name of the text box to focus.
+
+**Mouse buttons and extra keys.** The hotkey can be middle click or a mouse's side buttons, Mouse Button 4 (back) or 5 (forward), alone or with Ctrl, Alt, Shift or Win. While it's a hotkey, the button no longer does its usual job (such as opening links in a new tab, or "forward" in your browser); add a modifier, e.g. Ctrl + Middle Click, to keep the plain click. Left and right click and scrolling can't be used. Other buttons, macro keys or single-key pads work if their software (e.g. Razer Synapse) sets them to send a key: F13 to F24 are ideal, since no keyboard has them, and they need no Ctrl or Alt.
 
 General settings:
 
-- **Cancel hotkey** (`<ctrl>+<alt>+x`): stops the mic without sending. The text stays in the app's box.
+- **Cancel hotkey** (`<ctrl>+<alt>+x`): stops the mic without sending. The text stays in the app's box. It can also be a mouse button.
 - **Step delay**: the pause between AI Voice Relay's steps. Raise it if an app misses keys.
 - **Sound cues**: turn the beeps on or off.
 - **Start AI Voice Relay when Windows starts**.
 
-Settings are stored in `%APPDATA%\AI Voice Relay\config.json`, and the log in `%APPDATA%\AI Voice Relay\voicerelay.log`. If you edit `config.json` by hand, key combinations use [pynput's format](https://pynput.readthedocs.io/en/latest/keyboard.html#global-hotkeys): modifiers and special keys in angle brackets (`<ctrl>`, `<alt>`, `<shift>`, `<f9>`, `<space>`, `<enter>`), letters and digits as-is, joined with `+`, for example `<ctrl>+<alt>+1`.
+Settings are stored in `%APPDATA%\AI Voice Relay\config.json`, and the log in `%APPDATA%\AI Voice Relay\voicerelay.log`. If you edit `config.json` by hand, key combinations use [pynput's format](https://pynput.readthedocs.io/en/latest/keyboard.html#global-hotkeys): modifiers and special keys in angle brackets (`<ctrl>`, `<alt>`, `<shift>`, `<f9>`, `<space>`, `<enter>`), letters and digits as-is, joined with `+`, for example `<ctrl>+<alt>+1`. Hotkeys may also use `<mouse3>` (middle click), `<mouse4>` or `<mouse5>`, for example `<mouse5>` or `<ctrl>+<mouse3>`.
 
 ### Finding an app's settings
 
@@ -100,7 +109,7 @@ Settings are stored in `%APPDATA%\AI Voice Relay\config.json`, and the log in `%
 ## Known limitations
 
 - **The app must be open.** Its window can be behind others or minimized, but it can't be closed to the tray.
-- **AI Voice Relay tracks mic state itself.** If you also toggle the mic by hand, press the hotkey once more (or the cancel hotkey) to get back in sync.
+- **Mic state is only read from known apps.** For Claude, toggling the mic by hand stays in sync. For other apps AI Voice Relay tracks the state itself, so if you also toggle the mic by hand, press the hotkey once more (or the cancel hotkey) to get back in sync.
 - **Speech goes through the app.** Speech recognition, and its privacy terms, are the app's, not AI Voice Relay's.
 - **Focus switches briefly.** Windows doesn't let one app press keys in another app's background window, so the target app comes forward for a fraction of a second.
 - **One copy at a time.** Starting AI Voice Relay while it's already running does nothing; look for its icon in the tray.
@@ -113,7 +122,7 @@ Ideas welcome, as issues or PRs:
 - [ ] Pick the chat or session by name ("send to marketing")
 - [ ] Optional fully offline mode with a local Whisper model
 - [ ] Ready-made presets for popular apps (Claude, Codex, ChatGPT, Cursor, ...)
-- [ ] macOS support (a starting point is in `backends/macos.py`; it needs a Mac to finish and test)
+- [ ] **macOS support: in development** by the maintainer (starting point in `backends/macos.py`). Please open an issue before working on it.
 - [ ] Code-signed releases (in progress, see below) and winget packaging
 - [ ] Possibly a Rust + Tauri port for a smaller download
 

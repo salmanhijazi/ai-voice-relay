@@ -54,6 +54,13 @@ TEXT_BOX_PRESETS = {
     "claude": "Prompt",
 }
 
+# Accessible names of the mic button in apps we know (process name -> names it can have).
+# AI Voice Relay reads the button's on/off state to know whether the app is really
+# dictating, e.g. when the user started or stopped the mic inside the app itself.
+MIC_BUTTON_PRESETS = {
+    "claude": ("Press and hold to record", "Stop dictation"),
+}
+
 
 def config_dir() -> Path:
     override = os.environ.get("VOICERELAY_HOME")

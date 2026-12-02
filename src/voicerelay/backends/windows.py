@@ -12,6 +12,9 @@ mic shortcut means briefly bringing that app to the front:
 5. Hand focus back to the window the user was in (or minimize the app).
 
 The whole round trip usually takes 100 to 250 ms.
+
+For known apps, UI Automation also reports whether the app's mic button is on,
+so the engine can follow dictation the user started or stopped in the app itself.
 """
 
 from __future__ import annotations
@@ -30,7 +33,7 @@ import win32process
 from pynput import keyboard
 
 from voicerelay.backends import ControlError, not_open_error
-from voicerelay.config import Platform
+from voicerelay.config import MIC_BUTTON_PRESETS, Platform
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +57,7 @@ _SIDED_MODIFIERS = (
     (0xA1, 0),  # right Shift
 )
 _UIA_TREE_SCOPE_DESCENDANTS = 4
+_UIA_TOGGLE_STATE_PROPERTY = 30086  # UIA_ToggleToggleStatePropertyId; 0 = off, 1 = on
 
 
 # ---------------------------------------------------------------------- finding windows
@@ -187,11 +191,13 @@ def release_held_modifiers() -> None:
             user32.keybd_event(vk, 0, flags | _KEYEVENTF_KEYUP, 0)
 
 
-# ---------------------------------------------------------------------- text box (UI Automation)
+# ---------------------------------------------------------------------- UI Automation
 
 
-class _TextBoxFinder:
-    """Finds an app's text box by its accessible name, using UI Automation.
+class _Accessibility:
+    """Finds controls in an app by their accessible name, using UI Automation.
+
+    Used to focus the app's text box and to read whether its mic button is on.
 
     Uses the native ``FindFirst`` search, which takes about 40 ms in Claude;
     walking the tree from Python takes about 750 ms. Chromium/Electron apps only
@@ -213,13 +219,19 @@ class _TextBoxFinder:
             self._local.com = uiautomation.UIAutomationInitializerInThread()
             self._local.client = _AutomationClient.instance().IUIAutomation
             self._local.module = uiautomation
+            self._local.mic = None  # (hwnd, element) of the last mic button found
         return self._local.client, self._local.module
 
-    def find(self, hwnd: int, name: str, timeout: float = 0.0) -> Any | None:
+    def _find(self, hwnd: int, control_type: str, names: tuple[str, ...], timeout: float) -> Any | None:
+        """The first control of this type whose name is one of ``names``."""
         client, uia = self._client()
+        name_conditions = [client.CreatePropertyCondition(uia.PropertyId.NameProperty, n) for n in names]
+        name_condition = name_conditions[0]
+        for other in name_conditions[1:]:
+            name_condition = client.CreateOrCondition(name_condition, other)
         condition = client.CreateAndCondition(
-            client.CreatePropertyCondition(uia.PropertyId.ControlTypeProperty, uia.ControlType.EditControl),
-            client.CreatePropertyCondition(uia.PropertyId.NameProperty, name),
+            client.CreatePropertyCondition(uia.PropertyId.ControlTypeProperty, getattr(uia.ControlType, control_type)),
+            name_condition,
         )
         deadline = time.monotonic() + timeout
         while True:
@@ -230,13 +242,40 @@ class _TextBoxFinder:
                 return None
             time.sleep(0.05)
 
-    def focus(self, hwnd: int, name: str, timeout: float = 1.0) -> bool:
-        element = self.find(hwnd, name, timeout)
+    def find_text_box(self, hwnd: int, name: str, timeout: float = 0.0) -> Any | None:
+        return self._find(hwnd, "EditControl", (name,), timeout)
+
+    def focus_text_box(self, hwnd: int, name: str, timeout: float = 1.0) -> bool:
+        element = self.find_text_box(hwnd, name, timeout)
         if element is None:
             log.info("Text box %r not found", name)
             return False
         element.SetFocus()
         return True
+
+    def mic_is_on(self, hwnd: int, names: tuple[str, ...]) -> bool | None:
+        """Whether the mic button is switched on, or None if it can't be found.
+
+        The button is remembered, so after the first search each check is a single
+        property read (a few ms). If the app replaced the button, search again.
+        """
+        self._client()
+        cached = self._local.mic
+        if cached and cached[0] == hwnd:
+            state = _toggle_state(cached[1])
+            if state is not None:
+                return state
+        element = self._find(hwnd, "ButtonControl", names, timeout=0.0)
+        self._local.mic = (hwnd, element) if element else None
+        return _toggle_state(element) if element else None
+
+
+def _toggle_state(element: Any) -> bool | None:
+    try:
+        value = element.GetCurrentPropertyValue(_UIA_TOGGLE_STATE_PROPERTY)
+    except Exception:  # COMError: the element no longer exists
+        return None
+    return value == 1 if isinstance(value, int) else None  # anything else: not a toggle button
 
 
 # ---------------------------------------------------------------------- backend
@@ -245,11 +284,18 @@ class _TextBoxFinder:
 class WindowsBackend:
     def __init__(self) -> None:
         self._keyboard = keyboard.Controller()
-        self._text_boxes = _TextBoxFinder()
+        self._ui = _Accessibility()
 
     def list_apps(self) -> list[tuple[str, str]]:
         names: dict[int, str] = {}
         return [(_process_name(pid, names), title) for _hwnd, pid, title in _top_level_windows()]
+
+    def is_recording(self, platform: Platform) -> bool | None:
+        names = MIC_BUTTON_PRESETS.get(_strip_exe(platform.process_name))
+        if not names:
+            return None
+        hwnd = find_window(platform)
+        return self._ui.mic_is_on(hwnd, names) if hwnd else None
 
     def warm(self, platform: Platform) -> None:
         """Get the app to build its accessibility tree now rather than on the first press."""
@@ -257,8 +303,10 @@ class WindowsBackend:
             return
         hwnd = find_window(platform)
         if hwnd:
-            found = self._text_boxes.find(hwnd, platform.input_name, timeout=2.0) is not None
+            found = self._ui.find_text_box(hwnd, platform.input_name, timeout=2.0) is not None
             log.info("%s: text box %r %s", platform.name, platform.input_name, "ready" if found else "not found")
+            mic = {True: "on", False: "off"}.get(self.is_recording(platform), "unknown")
+            log.info("%s: mic is %s", platform.name, mic)
 
     def test(self, platform: Platform) -> str:
         hwnd = find_window(platform)
@@ -268,7 +316,7 @@ class WindowsBackend:
             raise ControlError(f"Windows wouldn't let AI Voice Relay switch to {platform.name}.")
         if not platform.input_name:
             return f"Found {platform.name} and brought it to the front."
-        if self._text_boxes.focus(hwnd, platform.input_name):
+        if self._ui.focus_text_box(hwnd, platform.input_name):
             return f"Found {platform.name} and focused its text box. The cursor should be blinking in it."
         return f"Found {platform.name}, but not its text box. The mic shortcut may still work."
 
@@ -296,7 +344,7 @@ class WindowsBackend:
         try:
             if platform.input_name:
                 try:
-                    self._text_boxes.focus(hwnd, platform.input_name)
+                    self._ui.focus_text_box(hwnd, platform.input_name)
                 except Exception:
                     log.exception("Could not focus the text box")  # the shortcut may work anyway
                 lap("textbox")

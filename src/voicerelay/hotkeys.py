@@ -1,10 +1,14 @@
-"""System-wide hotkeys, built on a pynput keyboard listener.
+"""System-wide hotkeys, built on pynput keyboard and mouse listeners.
 
-Hotkeys use pynput's format: ``"<ctrl>+<alt>+1"``, ``"<f9>"``, ``"<ctrl>+<shift>+v"``.
+Hotkeys use pynput's format: ``"<ctrl>+<alt>+1"``, ``"<f9>"``, ``"<ctrl>+<shift>+v"``,
+plus ``<mouse3>`` for middle click and ``<mouse4>``/``<mouse5>`` for the side buttons
+(back and forward), alone or with modifiers: ``"<mouse5>"``, ``"<ctrl>+<mouse3>"``.
+Left and right click and scrolling can't be hotkeys: you need them for everything else.
 
-Callbacks run on the operating system's keyboard hook. Windows silently removes
+Callbacks run on the operating system's input hooks. Windows silently removes
 low-level hooks that respond too slowly, so callbacks must return quickly; the
-engine only puts work on a queue from them.
+engine only puts work on a queue from them. The mouse hook sees every mouse
+movement, so it's only installed when a hotkey uses a mouse button.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pynput import keyboard
+from pynput import keyboard, mouse
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +36,15 @@ _MODIFIER_ALIASES = {
     _Key.cmd_r: _Key.cmd,
 }
 _WM_KEYDOWN, _WM_KEYUP, _WM_SYSKEYDOWN, _WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
+_WM_MBUTTONDOWN, _WM_MBUTTONUP = 0x207, 0x208
+_WM_XBUTTONDOWN, _WM_XBUTTONUP = 0x20B, 0x20C
+_MOUSE_DOWN = (_WM_MBUTTONDOWN, _WM_XBUTTONDOWN)
+_MOUSE_UP = (_WM_MBUTTONUP, _WM_XBUTTONUP)
+
+# Hotkey token -> pynput mouse button. Windows calls the side buttons XBUTTON1 and
+# XBUTTON2; mouse software such as Razer Synapse calls them Mouse Button 4 and 5.
+MOUSE_BUTTONS = {"mouse3": mouse.Button.middle, "mouse4": mouse.Button.x1, "mouse5": mouse.Button.x2}
+_XBUTTON_TOKENS = {1: "mouse4", 2: "mouse5"}  # high word of the hook's mouseData -> token
 
 
 def _normalize(key: Any) -> Any:
@@ -50,14 +63,33 @@ def _normalize(key: Any) -> Any:
     return key
 
 
+def split_mouse_button(combo: str) -> tuple[str, str | None]:
+    """Split a hotkey into its keyboard part and its mouse button token (or None).
+
+    ``"<ctrl>+<mouse5>"`` -> ``("<ctrl>", "mouse5")``. Raises ValueError for more than one button.
+    """
+    parts = [part.strip() for part in combo.split("+")] if combo else []
+    buttons = [part.strip("<>").lower() for part in parts if part.strip("<>").lower() in MOUSE_BUTTONS]
+    if len(buttons) > 1:
+        raise ValueError("a hotkey can use only one mouse button")
+    keys = "+".join(part for part in parts if part.strip("<>").lower() not in MOUSE_BUTTONS)
+    return keys, (buttons[0] if buttons else None)
+
+
 def parse_hotkey(combo: str) -> frozenset[Any]:
-    """The set of normalized keys in a hotkey. Raises ValueError if the combo is invalid."""
-    return frozenset(_normalize(k) for k in keyboard.HotKey.parse(combo))
+    """The set of normalized keys (and mouse button) in a hotkey. Raises ValueError if invalid."""
+    keys, button = split_mouse_button(combo)
+    parsed = frozenset(_normalize(k) for k in keyboard.HotKey.parse(keys)) if keys else frozenset()
+    if button:
+        return parsed | {("mouse", button)}
+    if not parsed:
+        raise ValueError("empty hotkey")
+    return parsed
 
 
 def _trigger_vk(combo: str) -> int | None:
     """Windows virtual-key code of the hotkey's last (non-modifier) key."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or split_mouse_button(combo)[1]:
         return None
     key = keyboard.HotKey.parse(combo)[-1]
     if isinstance(key, keyboard.Key):
@@ -78,9 +110,10 @@ def _trigger_vk(combo: str) -> int | None:
 
 @dataclass
 class _Binding:
-    keys: frozenset[Any]
+    keys: frozenset[Any]  # keyboard keys only
     callback: Callable[[], None]
     trigger_vk: int | None
+    mouse_button: str | None = None  # "mouse4" / "mouse5" for mouse hotkeys
 
 
 class HotkeyManager:
@@ -88,7 +121,8 @@ class HotkeyManager:
 
     Each hotkey fires once per press, however long it is held. On Windows, the
     auto-repeat of a held hotkey is swallowed, so holding Ctrl+Alt+S never types
-    "sss" into whatever window is in front.
+    "sss" into whatever window is in front. Likewise a mouse button used as a
+    hotkey is swallowed, so Mouse Button 5 doesn't also go forward in your browser.
     """
 
     def __init__(self) -> None:
@@ -96,34 +130,79 @@ class HotkeyManager:
         self._pressed: set[Any] = set()
         self._active: set[int] = set()  # indexes of bindings currently held down
         self._swallow_repeats: set[int] = set()  # trigger keys whose auto-repeat to drop
+        self._swallow_mouse_up: set[str] = set()  # buttons whose press was swallowed
         self._listener: keyboard.Listener | None = None
+        self._mouse_listener: mouse.Listener | None = None
 
     def add(self, combo: str, callback: Callable[[], None]) -> bool:
         """Register a hotkey. Returns False (and logs why) if the combo is invalid."""
         try:
             keys = parse_hotkey(combo)
             trigger_vk = _trigger_vk(combo)
+            button = split_mouse_button(combo)[1]
         except ValueError as exc:
             log.error("Invalid hotkey %r: %s", combo, exc)
             return False
-        self._bindings.append(_Binding(keys, callback, trigger_vk))
+        self._bindings.append(_Binding(keys - {("mouse", button)}, callback, trigger_vk, button))
         return True
 
     def start(self) -> None:
         if self._listener is not None or not self._bindings:
             return
-        options = {"win32_event_filter": self._win32_filter} if sys.platform == "win32" else {}
+        win32 = sys.platform == "win32"
+        options = {"win32_event_filter": self._win32_filter} if win32 else {}
         self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release, **options)
         self._listener.daemon = True
         self._listener.start()
+        if any(b.mouse_button for b in self._bindings):
+            # On Windows the filter does all the work, as only it can swallow the click.
+            mouse_options = {"win32_event_filter": self._win32_mouse_filter} if win32 else {"on_click": self._on_click}
+            self._mouse_listener = mouse.Listener(**mouse_options)
+            self._mouse_listener.daemon = True
+            self._mouse_listener.start()
 
     def stop(self) -> None:
-        if self._listener is not None:
-            self._listener.stop()
-            self._listener = None
+        for listener in (self._listener, self._mouse_listener):
+            if listener is not None:
+                listener.stop()
+        self._listener = self._mouse_listener = None
         self._pressed.clear()
         self._active.clear()
         self._swallow_repeats.clear()
+        self._swallow_mouse_up.clear()
+
+    def mouse_button_down(self, button: str) -> bool:
+        """Fire the hotkeys using this mouse button and the held keys. Returns True if any fired."""
+        fired = False
+        for binding in self._bindings:
+            if binding.mouse_button == button and binding.keys <= self._pressed:
+                fired = True
+                try:
+                    binding.callback()
+                except Exception:
+                    log.exception("Hotkey callback failed")
+        return fired
+
+    def _win32_mouse_filter(self, msg: int, data: Any) -> bool:
+        if msg not in _MOUSE_DOWN and msg not in _MOUSE_UP:
+            return True  # moves, left/right clicks and scrolling pass straight through
+        middle = msg in (_WM_MBUTTONDOWN, _WM_MBUTTONUP)
+        button = "mouse3" if middle else _XBUTTON_TOKENS.get(data.mouseData >> 16)
+        if button is None or self._mouse_listener is None:
+            return True
+        if msg in _MOUSE_DOWN:
+            if self.mouse_button_down(button):
+                self._swallow_mouse_up.add(button)
+                self._mouse_listener.suppress_event()  # the app under the cursor never sees it
+        elif button in self._swallow_mouse_up:
+            self._swallow_mouse_up.discard(button)
+            self._mouse_listener.suppress_event()
+        return True
+
+    def _on_click(self, _x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
+        token = next((t for t, b in MOUSE_BUTTONS.items() if b == button), None)
+        if token and pressed:
+            self.mouse_button_down(token)
 
     def _win32_filter(self, msg: int, data: Any) -> bool:
         vk = data.vkCode
@@ -137,6 +216,8 @@ class HotkeyManager:
     def _on_press(self, key: Any) -> None:
         self._pressed.add(_normalize(key))
         for index, binding in enumerate(self._bindings):
+            if binding.mouse_button:
+                continue  # fired by mouse_button_down
             if index not in self._active and binding.keys <= self._pressed:
                 self._active.add(index)
                 if binding.trigger_vk is not None:

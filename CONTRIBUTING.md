@@ -67,9 +67,10 @@ Each module starts with a docstring explaining its job and any non-obvious desig
 
 ## Good first contributions
 
-- **App presets.** Tell us the process name, mic shortcut and text box name of apps you use (ChatGPT, Codex, Cursor, Gemini, ...), or add them to `TEXT_BOX_PRESETS` in `config.py`.
-- **macOS support.** `backends/macos.py` is a starting point, but the tray and Settings window also need work: on macOS both must run on the main thread.
+- **App presets.** Tell us the process name, mic shortcut, text box name and mic button names of apps you use (ChatGPT, Codex, Cursor, Gemini, ...), or add them to `TEXT_BOX_PRESETS` and `MIC_BUTTON_PRESETS` in `config.py`.
 - **A Linux backend** (X11 via `xdotool`, or Wayland).
+
+macOS support is being built by the maintainer, so please open an issue before working on it. (`backends/macos.py` is the starting point; on macOS the tray and Settings window must also run on the main thread.)
 
 ## Guidelines
 

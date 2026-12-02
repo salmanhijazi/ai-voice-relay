@@ -130,7 +130,7 @@ class SettingsWindow:
             ("App", app_picker, "Pick from running apps, e.g. claude. The app must be open."),
             (
                 "Your hotkey",
-                HotkeyField(form, self.fields["hotkey"]),
+                HotkeyField(form, self.fields["hotkey"], allow_mouse=True),
                 "Click, then press your keys. Press once to start dictating, again to send.",
             ),
             (
@@ -175,7 +175,7 @@ class SettingsWindow:
         self.step_delay = tk.IntVar(value=self.data.step_delay_ms)
 
         ttk.Label(box, text="Cancel hotkey").grid(row=0, column=0, sticky="w", padx=(0, 8))
-        HotkeyField(box, self.cancel_hotkey, width=20).grid(row=0, column=1, sticky="w")
+        HotkeyField(box, self.cancel_hotkey, allow_mouse=True, width=20).grid(row=0, column=1, sticky="w")
         ttk.Label(box, text="Stops the mic without sending", foreground=HINT_COLOR).grid(
             row=0, column=2, sticky="w", padx=8
         )

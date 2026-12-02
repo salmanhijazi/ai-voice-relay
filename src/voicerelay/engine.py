@@ -4,6 +4,13 @@ Press a platform's hotkey once, and AI Voice Relay brings that app forward, pres
 the app's own mic shortcut and switches you back. Press it again, and it presses
 the mic shortcut to stop, then the send key, and switches you back.
 
+Following the app:
+    For apps whose mic state the backend can read (see ``MIC_BUTTON_PRESETS``),
+    each press acts on the app's real state rather than on what AI Voice Relay
+    last pressed: if you started dictation in the app yourself, the hotkey stops
+    and sends it. While dictating, the app is also checked about once a second,
+    so stopping the mic inside the app turns the tray icon back to ready.
+
 Threading model:
     Hotkey callbacks run on the operating system's keyboard hook. Windows
     silently removes hooks that take too long, so those callbacks only put work
@@ -30,6 +37,10 @@ from voicerelay.hotkeys import HotkeyManager
 from voicerelay.sounds import Cue
 
 log = logging.getLogger(__name__)
+
+_SYNC_INTERVAL = 1.0  # seconds between checks of the app's mic while dictating
+_SYNC_SETTLE = 1.5  # seconds after a key press before trusting the app's mic state
+_SYNC_OFF_READINGS = 2  # consecutive "mic off" readings before the tray goes back to ready
 
 
 class State(Enum):
@@ -77,6 +88,8 @@ class Engine:
         self._paused = False
         self._hotkeys_suspended = False
         self._pressed_at: float | None = None  # when the last hotkey fired, for latency logging
+        self._last_press = 0.0  # monotonic time keys were last sent to an app
+        self._off_readings = 0  # consecutive checks that found the app's mic off
 
     # ------------------------------------------------------------------ public API
 
@@ -143,8 +156,41 @@ class Engine:
         self._queue.put((fn, args))
 
     def _worker(self) -> None:
-        while (item := self._queue.get()) is not None:
+        while True:
+            try:
+                item = self._queue.get(timeout=_SYNC_INTERVAL if self._recording else None)
+            except queue.Empty:
+                self.sync_with_app()
+                continue
+            if item is None:
+                return
             self._run(*item)
+
+    def sync_with_app(self) -> None:
+        """Notice that dictation was stopped inside the app, and show ready again.
+
+        Runs on the worker thread about once a second while dictating; public for tests.
+        """
+        name = self._recording
+        if not name or time.monotonic() - self._last_press < _SYNC_SETTLE:
+            return
+        platform = self.settings.find_platform(name)
+        if platform is None or self._app_mic_on(platform) is not False:
+            self._off_readings = 0
+            return
+        self._off_readings += 1
+        if self._off_readings >= _SYNC_OFF_READINGS:
+            log.info("Dictation in %s was stopped in the app", name)
+            self._recording = None
+            self._emit_status()
+
+    def _app_mic_on(self, platform: Platform) -> bool | None:
+        """The app's real mic state, or None if the backend can't tell."""
+        try:
+            return self._backend.is_recording(platform)
+        except Exception:
+            log.debug("Could not read the mic state of %s", platform.name, exc_info=True)
+            return None
 
     def _run(self, fn: Callable[..., None], args: tuple[Any, ...]) -> None:
         try:
@@ -194,13 +240,24 @@ class Engine:
         platform = self.settings.find_platform(name)
         if platform is None or not platform.enabled:
             return
-        if self._recording == name:
+        mic_on = self._app_mic_on(platform)
+        if mic_on is None:  # can't tell: trust what we last pressed
+            mic_on = self._recording == name
+        elif mic_on != (self._recording == name):
+            log.info("%s's mic is %s in the app; following the app", name, "on" if mic_on else "off")
+            if self._recording == name:
+                self._recording = None  # stopped in the app: this press starts again
+
+        if mic_on:
+            if self._recording != name:  # started in the app, while another app may be ours
+                self._stop_current(send=False)
             self._stop(platform, send=True)
             return
         # Only one app dictates at a time: stop the other one (without sending) first.
         self._stop_current(send=False)
         self._press(platform, [platform.mic_keys])
         self._recording = name
+        self._off_readings = 0
         log.info("Dictation started in %s", name)
         self._play(Cue.START)
 
@@ -237,6 +294,7 @@ class Engine:
 
     def _press(self, platform: Platform, keys: list[str]) -> None:
         started = time.perf_counter()
+        self._last_press = time.monotonic()
         timings = self._backend.press(platform, keys, max(0, self.settings.step_delay_ms) / 1000)
         if self._pressed_at is not None:
             queued = round((started - self._pressed_at) * 1000)

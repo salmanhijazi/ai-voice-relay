@@ -1,11 +1,19 @@
-"""A Tk widget that records a key combination: click it, press the keys, done."""
+"""A Tk widget that records a key combination: click it, press the keys, done.
+
+It can also record middle click and the mouse's side buttons (Mouse Button 4
+and 5). Tk doesn't report the side buttons on Windows, so while recording, a
+short-lived pynput mouse listener watches for these and hands them to Tk
+through a queue.
+"""
 
 from __future__ import annotations
 
+import queue
 import re
 import sys
 import tkinter as tk
 from tkinter import ttk
+from typing import Any
 
 # Tk keysym of a modifier -> pynput modifier name.
 _MODIFIERS = {
@@ -73,7 +81,9 @@ _VK_PUNCTUATION = {
 _FUNCTION_KEY = re.compile(r"f\d{1,2}")
 
 _PROMPT = "Press the keys... (Esc to cancel)"
+_PROMPT_MOUSE = "Press keys or a mouse button..."
 _NEED_MODIFIER = "Add Ctrl, Alt, Shift or Win... (Esc to cancel)"
+_MOUSE_LABELS = {"mouse3": "Middle Click", "mouse4": "Mouse Button 4", "mouse5": "Mouse Button 5"}
 
 
 def key_token(keysym: str, keycode: int) -> str | None:
@@ -107,6 +117,8 @@ def format_hotkey(combo: str) -> str:
         name = token.strip().strip("<>")
         if name in _MODIFIER_LABELS:
             parts.append(_MODIFIER_LABELS[name])
+        elif name in _MOUSE_LABELS:
+            parts.append(_MOUSE_LABELS[name])
         elif _FUNCTION_KEY.fullmatch(name):
             parts.append(name.upper())
         elif token.startswith("<"):
@@ -122,15 +134,27 @@ class HotkeyField(ttk.Frame):
     ``variable`` holds the combo in pynput format, e.g. ``"<ctrl>+<alt>+1"``.
     With ``require_modifier`` (the default), bare keys such as ``A`` are rejected,
     since they'd fire while typing; function keys are always allowed.
+    With ``allow_mouse``, middle click and Mouse Button 4 and 5 can be recorded
+    too (alone or with modifiers). Leave it off for shortcuts AI Voice Relay types into an app.
     """
 
-    def __init__(self, parent: tk.Misc, variable: tk.StringVar, require_modifier: bool = True, width: int = 26) -> None:
+    def __init__(
+        self,
+        parent: tk.Misc,
+        variable: tk.StringVar,
+        require_modifier: bool = True,
+        allow_mouse: bool = False,
+        width: int = 26,
+    ) -> None:
         super().__init__(parent)
         self.variable = variable
         self.require_modifier = require_modifier
+        self.allow_mouse = allow_mouse
         self._display = tk.StringVar()
         self._held: set[str] = set()
         self._recording = False
+        self._mouse_listener: Any = None
+        self._mouse_clicks: queue.SimpleQueue[str] = queue.SimpleQueue()
 
         self.entry = ttk.Entry(self, textvariable=self._display, width=width, state="readonly", cursor="hand2")
         self.entry.pack(side="left", fill="x", expand=True)
@@ -140,6 +164,7 @@ class HotkeyField(ttk.Frame):
         self.entry.bind("<KeyPress>", self._on_press)
         self.entry.bind("<KeyRelease>", self._on_release)
         self.entry.bind("<FocusOut>", lambda _event: self._stop())
+        self.entry.bind("<Destroy>", lambda _event: self._stop_watching_mouse())
         variable.trace_add("write", lambda *_: self._show_value())
         self._show_value()
 
@@ -153,19 +178,69 @@ class HotkeyField(ttk.Frame):
 
     def _show_held(self) -> None:
         held = [_MODIFIER_LABELS[m] for m in _MODIFIER_ORDER if m in self._held]
-        self._display.set(" + ".join(held) + " + ..." if held else _PROMPT)
+        self._display.set(" + ".join(held) + " + ..." if held else self._prompt())
+
+    def _prompt(self) -> str:
+        return _PROMPT_MOUSE if self.allow_mouse else _PROMPT
 
     def _start(self, _event: tk.Event | None = None) -> str:
         self._recording = True
         self._held.clear()
-        self._display.set(_PROMPT)
+        self._display.set(self._prompt())
         self.entry.focus_set()
+        if self.allow_mouse:
+            self._watch_mouse()
         return "break"  # stop Tk's default handling (text selection, menu keys)
 
     def _stop(self) -> None:
         self._recording = False
         self._held.clear()
+        self._stop_watching_mouse()
         self._show_value()
+
+    def _set(self, combo: str) -> None:
+        self._recording = False
+        self._held.clear()
+        self._stop_watching_mouse()
+        self.variable.set(combo)
+
+    # Mouse buttons: pynput reports them on its own thread; Tk polls the queue.
+
+    def _watch_mouse(self) -> None:
+        if self._mouse_listener is not None:
+            return
+        from pynput import mouse
+
+        from voicerelay.hotkeys import MOUSE_BUTTONS
+
+        tokens = {button: token for token, button in MOUSE_BUTTONS.items()}
+
+        def on_click(_x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
+            if pressed and button in tokens:
+                self._mouse_clicks.put(tokens[button])
+
+        self._mouse_listener = mouse.Listener(on_click=on_click)
+        self._mouse_listener.daemon = True
+        self._mouse_listener.start()
+        self._poll_mouse()
+
+    def _poll_mouse(self) -> None:
+        if not self._recording or self._mouse_listener is None:
+            return
+        try:
+            token = self._mouse_clicks.get_nowait()
+        except queue.Empty:
+            self.after(30, self._poll_mouse)
+            return
+        modifiers = [m for m in _MODIFIER_ORDER if m in self._held]
+        self._set("+".join([f"<{m}>" for m in modifiers] + [f"<{token}>"]))
+
+    def _stop_watching_mouse(self) -> None:
+        if self._mouse_listener is not None:
+            self._mouse_listener.stop()
+            self._mouse_listener = None
+        while not self._mouse_clicks.empty():
+            self._mouse_clicks.get_nowait()
 
     def _on_press(self, event: tk.Event) -> str:
         if not self._recording:
@@ -192,9 +267,7 @@ class HotkeyField(ttk.Frame):
         if self.require_modifier and not modifiers and not _FUNCTION_KEY.fullmatch(token.strip("<>")):
             self._display.set(_NEED_MODIFIER)
             return "break"
-        self._recording = False
-        self._held.clear()
-        self.variable.set("+".join([f"<{m}>" for m in modifiers] + [token]))
+        self._set("+".join([f"<{m}>" for m in modifiers] + [token]))
         return "break"
 
     def _on_release(self, event: tk.Event) -> str:
