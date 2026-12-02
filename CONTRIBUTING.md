@@ -27,14 +27,14 @@ Before opening a PR, run the same checks as CI:
 
 ## Building and releasing
 
-Build the Windows app locally (the installer also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
+Build the Windows app (the installer also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)):
 
 ```powershell
 .\.venv\Scripts\pip install -e ".[build]"
 .\.venv\Scripts\python packaging\build.py
 ```
 
-This writes the app folder, the portable zip and the installer to `dist\`.
+This writes the app and its downloads to `dist`.
 
 Releases are built by GitHub Actions (`.github/workflows/release.yml`). To publish one, a maintainer:
 
@@ -49,17 +49,18 @@ The workflow checks that the tag matches the version, runs lint and tests, build
 |---|---|
 | `src/voicerelay/app.py` | Entry point, command line, wiring of the tray, engine and Settings window |
 | `src/voicerelay/engine.py` | Core logic: which app is dictating; start, send, cancel and pause |
-| `src/voicerelay/hotkeys.py` | System-wide hotkeys (pynput) |
+| `src/voicerelay/hotkeys.py` | System-wide hotkeys (pynput; on macOS, the event tap below) |
 | `src/voicerelay/backends/windows.py` | Windows: find, focus and press keys in other apps' windows |
-| `src/voicerelay/backends/macos.py` | Unfinished starting point for macOS (AppleScript, never run) |
-| `src/voicerelay/autostart.py` | "Start with Windows" (the per-user `Run` registry key) |
+| `src/voicerelay/backends/macos.py` | macOS: the same, as an untested skeleton |
+| `src/voicerelay/macos/` | Other macOS-only code: key codes, the event tap for hotkeys, permissions |
+| `src/voicerelay/autostart.py` | Start at sign-in (Windows registry, macOS LaunchAgent) |
 | `src/voicerelay/config.py` | Settings model, defaults, app presets and JSON storage |
 | `src/voicerelay/settings_ui.py` | The Settings window (Tkinter) |
 | `src/voicerelay/hotkey_field.py` | The click-and-press hotkey recorder widget |
 | `src/voicerelay/tray.py` | Tray icon and menu |
 | `src/voicerelay/icons.py` | The microphone icon, drawn in code |
 | `src/voicerelay/sounds.py` | Start, send, cancel and error beeps |
-| `packaging/build.py` | Builds the Windows app (PyInstaller), portable zip and installer |
+| `packaging/build.py` | Builds the app and its downloads (PyInstaller); its macOS part is untested |
 | `packaging/installer.iss` | The Inno Setup installer script |
 | `docs/make_screenshots.py` | Regenerates the README images in `docs/images/` after UI changes |
 
@@ -70,7 +71,22 @@ Each module starts with a docstring explaining its job and any non-obvious desig
 - **App presets.** Tell us the process name, mic shortcut, text box name and mic button names of apps you use (ChatGPT, Codex, Cursor, Gemini, ...), or add them to `TEXT_BOX_PRESETS` and `MIC_BUTTON_PRESETS` in `config.py`.
 - **A Linux backend** (X11 via `xdotool`, or Wayland).
 
-macOS support is being built by the maintainer, so please open an issue before working on it. (`backends/macos.py` is the starting point; on macOS the tray and Settings window must also run on the main thread.)
+## macOS
+
+macOS support is being built by the maintainer, so please open an issue before working on it. The code is a skeleton that has never run on a Mac, and GitHub Actions only tests and builds the Windows app for now.
+
+To check on a real Mac:
+
+- [ ] macOS asks for the Accessibility permission, and hotkeys work once it's granted, without a restart
+- [ ] The menu bar icon and its menu work, and Settings opens in front
+- [ ] The Settings fields record hotkeys, including ones with Option, and mouse buttons
+- [ ] Claude comes to the front, gets its keys, and the previous app comes back (also when Claude was minimized or hidden)
+- [ ] Claude's mic shortcut on macOS (the default here is Windows' Ctrl + D)
+- [ ] The names of Claude's text box and mic button, and whether the mic's on/off state can be read (`TEXT_BOX_PRESETS`, `MIC_BUTTON_PRESETS`)
+- [ ] Starting at sign-in, and only one copy running at a time
+- [ ] Keyboard layouts other than US
+
+Then: an Apple Developer account to sign and notarize the app (without it macOS warns people not to open it), and macOS jobs in `ci.yml` and `release.yml`.
 
 ## Guidelines
 

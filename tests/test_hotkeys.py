@@ -24,6 +24,16 @@ def test_format_hotkey(combo, expected):
     assert format_hotkey(combo) == expected
 
 
+@pytest.mark.parametrize("name", ["f9", "f13", "space", "enter", "page_up"])
+def test_special_key_hotkeys_fire(name):
+    # pynput reports these as Key.f9 when pressed, but parses "<f9>" as a key code.
+    fired = []
+    manager = HotkeyManager()
+    manager.add(f"<{name}>", lambda: fired.append(name))
+    manager._on_press(keyboard.Key[name])
+    assert fired == [name]
+
+
 def test_mouse_hotkeys_parse():
     assert parse_hotkey("<mouse5>") == {("mouse", "mouse5")}
     assert parse_hotkey("<ctrl>+<mouse4>") == {keyboard.Key.ctrl, ("mouse", "mouse4")}

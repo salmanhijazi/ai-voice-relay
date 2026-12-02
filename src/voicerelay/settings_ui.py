@@ -187,11 +187,11 @@ class SettingsWindow:
             row=1, column=2, sticky="w", padx=8, pady=(6, 0)
         )
         ttk.Checkbutton(box, text="Sound cues", variable=self.sounds).grid(row=2, column=1, sticky="w", pady=(6, 0))
-        # Not part of Settings: the registry is the source of truth (see autostart.py).
+        # Not part of Settings: the system is the source of truth (see autostart.py).
         self._autostart_was = autostart.is_enabled()
         self.autostart = tk.BooleanVar(value=self._autostart_was)
         if autostart.is_supported():
-            ttk.Checkbutton(box, text="Start AI Voice Relay when Windows starts", variable=self.autostart).grid(
+            ttk.Checkbutton(box, text=autostart.LABEL, variable=self.autostart).grid(
                 row=3, column=1, columnspan=2, sticky="w", pady=(6, 0)
             )
 
@@ -334,7 +334,7 @@ class SettingsWindow:
             try:
                 autostart.set_enabled(self.autostart.get())
             except OSError as exc:
-                self._show_error(f"Couldn't change the Windows startup setting: {exc}")
+                self._show_error(f"Couldn't change the startup setting: {exc}")
                 return
         self._on_save(copy.deepcopy(self.data))
         log.info("Settings saved")

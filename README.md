@@ -3,7 +3,7 @@
 [![CI](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanhijazi/ai-voice-relay/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/salmanhijazi/ai-voice-relay)](https://github.com/salmanhijazi/ai-voice-relay/releases/latest)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#install)
-[![macOS: in development](https://img.shields.io/badge/macOS-in%20development-lightgrey)](#macos)
+[![macOS: coming](https://img.shields.io/badge/macOS-coming-lightgrey)](#macos)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Talk to Claude, Codex or any other desktop AI app without switching to it.**
@@ -20,7 +20,7 @@ Ctrl+Alt+1  ->  Claude's mic turns off, message is sent
 - **Any number of apps.** Add a "platform" for each app, with its own hotkey and mic shortcut.
 - **Tiny and local.** No account, no network calls, no audio processing of its own. AI Voice Relay only presses keys.
 
-> Status: early (v0.1), **Windows 10 and 11**. **macOS is in development** and will ship from the same [Releases page](#macos).
+> Status: early (v0.1), **Windows 10 and 11**. **[macOS is coming](#macos)**; releases are Windows-only for now.
 
 ## How it works
 
@@ -54,7 +54,7 @@ Every release is built from this repository's source by [GitHub Actions](.github
 
 ### macOS
 
-macOS support is in development by the maintainer. When it's ready, each release will include a macOS download (`AIVoiceRelay-x.y.z-macos.dmg`) next to the Windows files, built from the same code. To hear when it lands, click **Watch → Custom → Releases** at the top of this page. If you'd like to help, please comment on or open an issue first, so we don't build it twice.
+**macOS support is coming.** The maintainer is working on it: the first code is in this repository, but it hasn't been tried on a Mac, so there's no Mac download yet. When it's ready, each release will include macOS downloads (`AIVoiceRelay-x.y.z-macos-arm64.dmg` for Apple silicon, `-x86_64` for Intel) next to the Windows files, built from the same code. To hear when it lands, click **Watch → Custom → Releases** at the top of this page. If you'd like to help, please comment on or open an issue first, so we don't build it twice.
 
 ### Run from source
 
@@ -122,7 +122,7 @@ Ideas welcome, as issues or PRs:
 - [ ] Pick the chat or session by name ("send to marketing")
 - [ ] Optional fully offline mode with a local Whisper model
 - [ ] Ready-made presets for popular apps (Claude, Codex, ChatGPT, Cursor, ...)
-- [ ] **macOS support: in development** by the maintainer (starting point in `backends/macos.py`). Please open an issue before working on it.
+- [ ] **macOS support: coming**, by the maintainer (a skeleton is in place, see [CONTRIBUTING.md](CONTRIBUTING.md#macos)). Please open an issue before working on it.
 - [ ] Code-signed releases (in progress, see below) and winget packaging
 - [ ] Possibly a Rust + Tauri port for a smaller download
 

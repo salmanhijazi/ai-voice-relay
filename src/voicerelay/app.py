@@ -2,8 +2,8 @@
 
 Threads at runtime:
     * main thread: Tk event loop (Settings window, dialogs)
-    * pystray thread: the tray icon and its menu
-    * keyboard hook thread: pynput listener (hotkeys)
+    * pystray thread: the tray icon and its menu (macOS: on the main thread)
+    * input hook threads: hotkeys
     * engine worker: presses keys in target apps
 
 Tk is not thread-safe, so other threads hand UI work to the main thread through
@@ -23,6 +23,7 @@ from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import TracebackType
+from typing import IO
 
 from voicerelay import __version__
 from voicerelay.config import Platform, Settings, config_dir, config_path, load_settings, log_path, save_settings
@@ -35,6 +36,7 @@ log = logging.getLogger("voicerelay")
 
 _UI_POLL_MS = 50
 _SINGLE_INSTANCE_MUTEX = "AIVoiceRelay.SingleInstance"
+_lock_file: IO[str] | None = None  # macOS/Linux: kept open while running
 
 
 class App:
@@ -47,6 +49,11 @@ class App:
         self.root = tk.Tk()
         self.root.withdraw()  # no main window; only the tray icon and the Settings window
         apply_window_icon(self.root)
+        if sys.platform == "darwin":
+            from voicerelay.macos.system import has_accessibility, hide_dock_icon
+
+            hide_dock_icon()
+            has_accessibility(ask=True)
         # With the windowed launcher there's no console, so Tk's default error printout is lost.
         self.root.report_callback_exception = self._on_tk_error
 
@@ -161,7 +168,7 @@ def _enable_dpi_awareness() -> None:
 def _acquire_single_instance() -> bool:
     """False if AI Voice Relay is already running (two instances would both react to hotkeys)."""
     if sys.platform != "win32":
-        return True
+        return _acquire_lock_file(config_dir() / "running.lock")
     import ctypes
 
     error_already_exists = 183
@@ -169,6 +176,19 @@ def _acquire_single_instance() -> bool:
     # The mutex lives as long as the process; Windows releases it on exit.
     kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX)
     return ctypes.get_last_error() != error_already_exists
+
+
+def _acquire_lock_file(path: Path) -> bool:
+    """Lock a file for as long as the process lives. The system releases it on exit."""
+    import fcntl
+
+    global _lock_file
+    _lock_file = path.open("w")
+    try:
+        fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def _open_path(path: Path) -> None:

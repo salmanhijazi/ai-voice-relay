@@ -12,8 +12,11 @@ import queue
 import re
 import sys
 import tkinter as tk
+from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
+
+from voicerelay.macos.keys import KEY_NAMES
 
 # Tk keysym of a modifier -> pynput modifier name.
 _MODIFIERS = {
@@ -31,7 +34,9 @@ _MODIFIERS = {
     "Meta_R": "cmd",
 }
 _MODIFIER_ORDER = ["ctrl", "alt", "shift", "cmd"]
-_MODIFIER_LABELS = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "cmd": "Win" if sys.platform == "win32" else "Cmd"}
+_MODIFIER_LABELS = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "cmd": "Win"}
+if sys.platform == "darwin":
+    _MODIFIER_LABELS |= {"alt": "Option", "cmd": "Cmd"}
 
 # Tk keysym -> pynput special key name.
 _SPECIAL_KEYS = {
@@ -82,7 +87,7 @@ _FUNCTION_KEY = re.compile(r"f\d{1,2}")
 
 _PROMPT = "Press the keys... (Esc to cancel)"
 _PROMPT_MOUSE = "Press keys or a mouse button..."
-_NEED_MODIFIER = "Add Ctrl, Alt, Shift or Win... (Esc to cancel)"
+_NEED_MODIFIER = f"Add Ctrl, {_MODIFIER_LABELS['alt']}, Shift or {_MODIFIER_LABELS['cmd']}... (Esc to cancel)"
 _MOUSE_LABELS = {"mouse3": "Middle Click", "mouse4": "Mouse Button 4", "mouse5": "Mouse Button 5"}
 
 
@@ -99,6 +104,12 @@ def key_token(keysym: str, keycode: int) -> str | None:
             return f"<f{keycode - 0x6F}>"
         if keycode in _VK_PUNCTUATION:
             return _VK_PUNCTUATION[keycode]
+    if sys.platform == "darwin":
+        # Tk on macOS keeps the key code in the top 8 bits. Option changes the keysym
+        # (Option+1 is "exclamdown"), so the key code is the one to trust.
+        name = KEY_NAMES.get((keycode >> 24) & 0xFF)
+        if name:
+            return name if len(name) == 1 else f"<{name}>"
     if keysym in _SPECIAL_KEYS:
         return f"<{_SPECIAL_KEYS[keysym]}>"
     if keysym in _PUNCTUATION:
@@ -126,6 +137,30 @@ def format_hotkey(combo: str) -> str:
         else:
             parts.append(name.upper())
     return " + ".join(parts)
+
+
+def _mouse_button_listener(on_token: Callable[[str], None]) -> Any:
+    """A listener, not yet started, that reports presses of mouse buttons that can be hotkeys."""
+    if sys.platform == "darwin":
+        from voicerelay.macos.event_tap import EventTap
+
+        def on_event(kind: str, code: Any, pressed: bool, _modifiers: set[str]) -> bool:
+            if kind == "mouse" and pressed:
+                on_token(code)
+            return False
+
+        return EventTap(on_event)
+
+    from pynput import mouse
+
+    from voicerelay.hotkeys import mouse_token
+
+    def on_click(_x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
+        token = mouse_token(button)
+        if pressed and token:
+            on_token(token)
+
+    return mouse.Listener(on_click=on_click)  # a daemon thread
 
 
 class HotkeyField(ttk.Frame):
@@ -209,18 +244,7 @@ class HotkeyField(ttk.Frame):
     def _watch_mouse(self) -> None:
         if self._mouse_listener is not None:
             return
-        from pynput import mouse
-
-        from voicerelay.hotkeys import MOUSE_BUTTONS
-
-        tokens = {button: token for token, button in MOUSE_BUTTONS.items()}
-
-        def on_click(_x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
-            if pressed and button in tokens:
-                self._mouse_clicks.put(tokens[button])
-
-        self._mouse_listener = mouse.Listener(on_click=on_click)
-        self._mouse_listener.daemon = True
+        self._mouse_listener = _mouse_button_listener(self._mouse_clicks.put)
         self._mouse_listener.start()
         self._poll_mouse()
 

@@ -1,4 +1,4 @@
-"""System-wide hotkeys, built on pynput keyboard and mouse listeners.
+"""System-wide hotkeys, built on pynput listeners (on macOS, on our own event tap).
 
 Hotkeys use pynput's format: ``"<ctrl>+<alt>+1"``, ``"<f9>"``, ``"<ctrl>+<shift>+v"``,
 plus ``<mouse3>`` for middle click and ``<mouse4>``/``<mouse5>`` for the side buttons
@@ -21,6 +21,8 @@ from typing import Any
 
 from pynput import keyboard, mouse
 
+from voicerelay.macos.keys import KEY_CODES
+
 log = logging.getLogger(__name__)
 
 _Key = keyboard.Key
@@ -35,24 +37,34 @@ _MODIFIER_ALIASES = {
     _Key.cmd_l: _Key.cmd,
     _Key.cmd_r: _Key.cmd,
 }
+_MODIFIERS = {_Key.ctrl, _Key.alt, _Key.shift, _Key.cmd}
 _WM_KEYDOWN, _WM_KEYUP, _WM_SYSKEYDOWN, _WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 _WM_MBUTTONDOWN, _WM_MBUTTONUP = 0x207, 0x208
 _WM_XBUTTONDOWN, _WM_XBUTTONUP = 0x20B, 0x20C
 _MOUSE_DOWN = (_WM_MBUTTONDOWN, _WM_XBUTTONDOWN)
 _MOUSE_UP = (_WM_MBUTTONUP, _WM_XBUTTONUP)
 
-# Hotkey token -> pynput mouse button. Windows calls the side buttons XBUTTON1 and
-# XBUTTON2; mouse software such as Razer Synapse calls them Mouse Button 4 and 5.
-MOUSE_BUTTONS = {"mouse3": mouse.Button.middle, "mouse4": mouse.Button.x1, "mouse5": mouse.Button.x2}
+# pynput's name for a mouse button -> hotkey token. Windows calls the side buttons XBUTTON1
+# and XBUTTON2; mouse software such as Razer Synapse calls them Mouse Button 4 and 5.
+# Looked up by name because pynput only defines the side buttons on some systems.
+_BUTTON_TOKENS = {"middle": "mouse3", "x1": "mouse4", "x2": "mouse5", "button8": "mouse4", "button9": "mouse5"}
+MOUSE_TOKENS = frozenset(_BUTTON_TOKENS.values())
 _XBUTTON_TOKENS = {1: "mouse4", 2: "mouse5"}  # high word of the hook's mouseData -> token
 
 
 def _normalize(key: Any) -> Any:
     """Make keys comparable: left/right modifiers become one, letters ignore Ctrl and Shift."""
     if isinstance(key, keyboard.Key):
-        return _MODIFIER_ALIASES.get(key, key)
+        key = _MODIFIER_ALIASES.get(key, key)
+        if key in _MODIFIERS:
+            return key
+        # pynput reports a pressed F9 as Key.f9, but parses "<f9>" into its key code.
+        return ("vk", key.value.vk)
     if isinstance(key, keyboard.KeyCode):
         vk = key.vk
+        if sys.platform == "darwin":
+            # Option changes the character (Option+1 types "¡"), so compare key codes only.
+            return ("vk", KEY_CODES.get((key.char or "").lower()) if vk is None else vk)
         # Windows reports Ctrl+C as the control character "\x03". Letters and digits
         # have virtual-key codes equal to their ASCII codes, so use those instead.
         if sys.platform == "win32" and vk is not None and (0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A):
@@ -63,16 +75,21 @@ def _normalize(key: Any) -> Any:
     return key
 
 
+def mouse_token(button: Any) -> str | None:
+    """Hotkey token of a pynput mouse button, or None if it can't be a hotkey."""
+    return _BUTTON_TOKENS.get(button.name)
+
+
 def split_mouse_button(combo: str) -> tuple[str, str | None]:
     """Split a hotkey into its keyboard part and its mouse button token (or None).
 
     ``"<ctrl>+<mouse5>"`` -> ``("<ctrl>", "mouse5")``. Raises ValueError for more than one button.
     """
     parts = [part.strip() for part in combo.split("+")] if combo else []
-    buttons = [part.strip("<>").lower() for part in parts if part.strip("<>").lower() in MOUSE_BUTTONS]
+    buttons = [part.strip("<>").lower() for part in parts if part.strip("<>").lower() in MOUSE_TOKENS]
     if len(buttons) > 1:
         raise ValueError("a hotkey can use only one mouse button")
-    keys = "+".join(part for part in parts if part.strip("<>").lower() not in MOUSE_BUTTONS)
+    keys = "+".join(part for part in parts if part.strip("<>").lower() not in MOUSE_TOKENS)
     return keys, (buttons[0] if buttons else None)
 
 
@@ -133,6 +150,7 @@ class HotkeyManager:
         self._swallow_mouse_up: set[str] = set()  # buttons whose press was swallowed
         self._listener: keyboard.Listener | None = None
         self._mouse_listener: mouse.Listener | None = None
+        self._tap: Any = None  # macOS only
 
     def add(self, combo: str, callback: Callable[[], None]) -> bool:
         """Register a hotkey. Returns False (and logs why) if the combo is invalid."""
@@ -147,7 +165,13 @@ class HotkeyManager:
         return True
 
     def start(self) -> None:
-        if self._listener is not None or not self._bindings:
+        if self._listener is not None or self._tap is not None or not self._bindings:
+            return
+        if sys.platform == "darwin":
+            from voicerelay.macos.event_tap import EventTap
+
+            self._tap = EventTap(self.on_mac_event)
+            self._tap.start()
             return
         win32 = sys.platform == "win32"
         options = {"win32_event_filter": self._win32_filter} if win32 else {}
@@ -162,10 +186,10 @@ class HotkeyManager:
             self._mouse_listener.start()
 
     def stop(self) -> None:
-        for listener in (self._listener, self._mouse_listener):
+        for listener in (self._listener, self._mouse_listener, self._tap):
             if listener is not None:
                 listener.stop()
-        self._listener = self._mouse_listener = None
+        self._listener = self._mouse_listener = self._tap = None
         self._pressed.clear()
         self._active.clear()
         self._swallow_repeats.clear()
@@ -200,9 +224,37 @@ class HotkeyManager:
         return True
 
     def _on_click(self, _x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
-        token = next((t for t, b in MOUSE_BUTTONS.items() if b == button), None)
+        token = mouse_token(button)
         if token and pressed:
             self.mouse_button_down(token)
+
+    def on_mac_event(self, kind: str, code: Any, pressed: bool, modifiers: set[str]) -> bool:
+        """Handle an event from the macOS event tap. Returns True to hide it from other apps."""
+        # Every event says which modifiers are held, so there's no need to track them.
+        held = {key for key in self._pressed if isinstance(key, tuple)}
+        self._pressed = held | {keyboard.Key[name] for name in modifiers}
+        self._forget_released()
+        if kind == "mouse":
+            if pressed:
+                if not self.mouse_button_down(code):
+                    return False
+                self._swallow_mouse_up.add(code)
+                return True
+            swallow = code in self._swallow_mouse_up
+            self._swallow_mouse_up.discard(code)
+            return swallow
+        if kind == "key":
+            if not pressed:
+                self._key_up(("vk", code))
+                swallow = code in self._swallow_repeats
+                self._swallow_repeats.discard(code)
+                return swallow
+            if code in self._swallow_repeats:
+                return True  # auto-repeat of a held hotkey
+            if self._key_down(("vk", code)):
+                self._swallow_repeats.add(code)
+                return True
+        return False
 
     def _win32_filter(self, msg: int, data: Any) -> bool:
         vk = data.vkCode
@@ -213,12 +265,23 @@ class HotkeyManager:
                 self._listener.suppress_event()  # this repeat never reaches any app
         return True
 
-    def _on_press(self, key: Any) -> None:
-        self._pressed.add(_normalize(key))
+    def _on_press(self, key: Any, *_: Any) -> None:
+        if key is not None:
+            self._key_down(_normalize(key))
+
+    def _on_release(self, key: Any, *_: Any) -> None:
+        if key is not None:
+            self._key_up(_normalize(key))
+
+    def _key_down(self, key: Any) -> bool:
+        """Returns True if a hotkey fired."""
+        fired = False
+        self._pressed.add(key)
         for index, binding in enumerate(self._bindings):
             if binding.mouse_button:
                 continue  # fired by mouse_button_down
             if index not in self._active and binding.keys <= self._pressed:
+                fired = True
                 self._active.add(index)
                 if binding.trigger_vk is not None:
                     self._swallow_repeats.add(binding.trigger_vk)
@@ -226,7 +289,11 @@ class HotkeyManager:
                     binding.callback()
                 except Exception:
                     log.exception("Hotkey callback failed")
+        return fired
 
-    def _on_release(self, key: Any) -> None:
-        self._pressed.discard(_normalize(key))
+    def _key_up(self, key: Any) -> None:
+        self._pressed.discard(key)
+        self._forget_released()
+
+    def _forget_released(self) -> None:
         self._active = {i for i in self._active if self._bindings[i].keys <= self._pressed}

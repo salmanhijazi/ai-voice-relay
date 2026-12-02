@@ -1,7 +1,8 @@
-"""System tray icon: shows the current state and holds the main menu."""
+"""System tray (macOS: menu bar) icon: shows the current state and holds the main menu."""
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import pystray
@@ -34,10 +35,19 @@ class Tray:
         self.icon = pystray.Icon("AI Voice Relay", draw_icon(State.READY), "AI Voice Relay - Ready", menu)
 
     def start(self) -> None:
-        self.icon.run_detached()
+        if sys.platform == "darwin":
+            # Tk's main loop runs the icon too. By default pystray would show it from
+            # another thread, and macOS only allows UI work on the main one.
+            self.icon.run_detached(setup=lambda _icon: None)
+            self.icon.visible = True
+        else:
+            self.icon.run_detached()
 
     def stop(self) -> None:
-        self.icon.stop()
+        if sys.platform == "darwin":
+            self.icon.visible = False  # stop() would end Tk's main loop, which Tk does itself
+        else:
+            self.icon.stop()
 
     def update(self, status: Status) -> None:
         if status.state is not self._status.state:

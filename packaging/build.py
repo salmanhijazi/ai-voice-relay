@@ -1,9 +1,13 @@
-"""Build the Windows release of VoiceRelay.
+"""Build the release of AI Voice Relay for the system this runs on.
 
-Produces, in ``dist/``:
-    AIVoiceRelay/                        the app folder (AIVoiceRelay.exe and its files)
+On Windows, produces in ``dist/``:
+    AIVoiceRelay/                          the app folder (AIVoiceRelay.exe and its files)
     AIVoiceRelay-<version>-portable.zip    that folder, zipped, for use without installing
     AIVoiceRelay-<version>-setup.exe       the installer (needs Inno Setup 6)
+
+On macOS (untested; no workflow runs this yet):
+    AIVoiceRelay.app                       the app, not signed by an Apple developer account
+    AIVoiceRelay-<version>-macos-<cpu>.dmg the app and a shortcut to Applications
 
 Usage, from the repository root with the dev environment active:
     pip install -e ".[build]"
@@ -18,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -25,6 +31,7 @@ import sys
 from pathlib import Path
 
 import voicerelay
+from voicerelay.autostart import LAUNCH_AGENT_LABEL as BUNDLE_ID
 from voicerelay.engine import State
 from voicerelay.icons import draw_icon
 
@@ -129,16 +136,74 @@ def build_installer(iscc: Path, app_dir: Path, icon: Path, version: str) -> Path
     return DIST / f"{EXE_NAME}-{version}-setup.exe"
 
 
+def build_mac_app(icon: Path, version: str) -> Path:
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--windowed",  # makes a .app
+            "--name", EXE_NAME,
+            "--icon", str(icon),
+            "--osx-bundle-identifier", BUNDLE_ID,
+            # Backends chosen at runtime by platform, invisible to PyInstaller's import scan.
+            "--hidden-import", "pynput.keyboard._darwin",
+            "--hidden-import", "pynput.mouse._darwin",
+            "--hidden-import", "pystray._darwin",
+            "--distpath", str(DIST),
+            "--workpath", str(BUILD / "pyinstaller"),
+            "--specpath", str(BUILD),
+            str(PACKAGING / "launcher.py"),
+        ],
+        check=True,
+    )  # fmt: skip
+    app = DIST / f"{EXE_NAME}.app"
+    info_path = app / "Contents" / "Info.plist"
+    info = plistlib.loads(info_path.read_bytes())
+    info |= {
+        "CFBundleDisplayName": APP_NAME,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSUIElement": True,  # menu bar only, no Dock icon
+    }
+    info_path.write_bytes(plistlib.dumps(info))
+    # Editing Info.plist breaks PyInstaller's placeholder ("ad hoc") signature, so redo it.
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
+    return app
+
+
+def build_dmg(app: Path, version: str) -> Path:
+    contents = BUILD / "dmg"
+    shutil.rmtree(contents, ignore_errors=True)
+    contents.mkdir()
+    shutil.copytree(app, contents / app.name, symlinks=True)
+    (contents / "Applications").symlink_to("/Applications")
+    dmg = DIST / f"{EXE_NAME}-{version}-macos-{platform.machine()}.dmg"
+    subprocess.run(
+        ["hdiutil", "create", "-volname", APP_NAME, "-srcfolder", str(contents), "-format", "UDZO", "-ov", str(dmg)],
+        check=True,
+    )
+    return dmg
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--require-installer", action="store_true", help="fail if Inno Setup isn't installed")
     args = parser.parse_args()
 
-    if sys.platform != "win32":
-        sys.exit("The release build is Windows-only for now.")
+    if sys.platform not in ("win32", "darwin"):
+        sys.exit("There's no release build for this system yet.")
     version = voicerelay.__version__
     BUILD.mkdir(exist_ok=True)
     shutil.rmtree(DIST, ignore_errors=True)
+
+    if sys.platform == "darwin":
+        icon = BUILD / "voicerelay.icns"
+        draw_icon(State.READY, 1024).save(icon)
+        print(f"Disk image: {build_dmg(build_mac_app(icon, version), version)}")
+        return
 
     icon = BUILD / "voicerelay.ico"
     version_file = BUILD / "version_info.txt"
