@@ -8,8 +8,16 @@ Following the app:
     For apps whose mic state the backend can read (see ``MIC_BUTTON_PRESETS``),
     each press acts on the app's real state rather than on what AI Voice Relay
     last pressed: if you started dictation in the app yourself, the hotkey stops
-    and sends it. While dictating, the app is also checked about once a second,
-    so stopping the mic inside the app turns the tray icon back to ready.
+    and sends it. The apps are also checked every second or two (every second
+    while dictating), so the status (tray icon, listening label) follows the
+    app's real mic: starting or stopping it inside the app shows up within
+    about two seconds.
+
+Showing an app:
+    A platform's ``show_hotkey`` brings the app to the front and leaves it there,
+    e.g. to pick a chat with the app's own shortcuts. Pressed again, it switches
+    back to the window you were in. While the app is in front, for whatever
+    reason, the dictation hotkey works in place: no window switching at all.
 
 Threading model:
     Hotkey callbacks run on the operating system's keyboard hook. Windows
@@ -39,8 +47,10 @@ from voicerelay.sounds import Cue
 log = logging.getLogger(__name__)
 
 _SYNC_INTERVAL = 1.0  # seconds between checks of the app's mic while dictating
+_IDLE_SYNC_INTERVAL = 2.0  # seconds between checks of the apps' mics otherwise
+_STOP_TIMEOUT = 5.0  # seconds to wait for a press in progress when quitting
 _SYNC_SETTLE = 1.5  # seconds after a key press before trusting the app's mic state
-_SYNC_OFF_READINGS = 2  # consecutive "mic off" readings before the tray goes back to ready
+_SYNC_OFF_READINGS = 2  # consecutive "mic off" readings before the status goes back to ready
 
 
 class State(Enum):
@@ -53,6 +63,7 @@ class State(Enum):
 class Status:
     state: State
     target: str = ""  # platform name while recording
+    since: float | None = None  # time.monotonic() when recording started
 
     def describe(self) -> str:
         if self.state is State.RECORDING:
@@ -85,23 +96,39 @@ class Engine:
         self._queue: queue.Queue[tuple[Callable[..., None], tuple[Any, ...]] | None] = queue.Queue()
         self._hotkeys: HotkeyManager | None = None
         self._recording: str | None = None  # name of the platform that is dictating
+        self._recording_since: float | None = None  # time.monotonic() when it started
         self._paused = False
         self._hotkeys_suspended = False
         self._pressed_at: float | None = None  # when the last hotkey fired, for latency logging
         self._last_press = 0.0  # monotonic time keys were last sent to an app
         self._off_readings = 0  # consecutive checks that found the app's mic off
+        self._shown: tuple[str, Any] | None = None  # (platform name, backend's note) of the app we brought forward
+        self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ public API
 
     def start(self) -> None:
         """Start the worker thread and register the hotkeys."""
-        threading.Thread(target=self._worker, name="voicerelay-engine", daemon=True).start()
+        self._thread = threading.Thread(target=self._worker, name="voicerelay-engine", daemon=True)
+        self._thread.start()
         self._submit(self._apply, self.settings)
 
     def stop(self) -> None:
+        """Stop the hotkeys, drop queued presses, and wait for one in progress to finish.
+
+        Waiting matters: a press in progress may have made the app see-through, and puts
+        it back as it finishes.
+        """
         if self._hotkeys:
             self._hotkeys.stop()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
         self._queue.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=_STOP_TIMEOUT)
 
     def apply_settings(self, settings: Settings) -> None:
         self._submit(self._apply, copy.deepcopy(settings))
@@ -111,9 +138,13 @@ class Engine:
         self._pressed_at = time.perf_counter()
         self._submit(self._toggle, platform_name)
 
+    def toggle_shown(self, platform_name: str) -> None:
+        """Bring the app to the front, or if it's in front because of this, switch back."""
+        self._submit(self._toggle_shown, platform_name)
+
     def cancel(self) -> None:
-        """Stop dictating without sending. The text stays in the app's text box."""
-        self._submit(self._stop_current, False)
+        """Stop dictating without sending, and empty the app's text box."""
+        self._submit(self._stop_current, False, True)
 
     def test(self, platform: Platform, on_result: TestCallback) -> None:
         """Bring the app forward and focus its text box (no keys pressed), then report."""
@@ -137,7 +168,7 @@ class Engine:
         if self._paused:
             return Status(State.PAUSED)
         if self._recording:
-            return Status(State.RECORDING, self._recording)
+            return Status(State.RECORDING, self._recording, self._recording_since)
         return Status(State.READY)
 
     def run_pending(self) -> None:
@@ -158,7 +189,7 @@ class Engine:
     def _worker(self) -> None:
         while True:
             try:
-                item = self._queue.get(timeout=_SYNC_INTERVAL if self._recording else None)
+                item = self._queue.get(timeout=_SYNC_INTERVAL if self._recording else _IDLE_SYNC_INTERVAL)
             except queue.Empty:
                 self.sync_with_app()
                 continue
@@ -167,12 +198,21 @@ class Engine:
             self._run(*item)
 
     def sync_with_app(self) -> None:
-        """Notice that dictation was stopped inside the app, and show ready again.
+        """Follow the apps' real mics: notice dictation started or stopped inside an app.
 
-        Runs on the worker thread about once a second while dictating; public for tests.
+        Runs on the worker thread every second or two; public for tests.
         """
+        if self._paused or time.monotonic() - self._last_press < _SYNC_SETTLE:
+            return
         name = self._recording
-        if not name or time.monotonic() - self._last_press < _SYNC_SETTLE:
+        if not name:
+            for platform in self.settings.platforms:
+                if platform.enabled and self._app_mic_on(platform):
+                    log.info("Dictation in %s was started in the app", platform.name)
+                    self._set_recording(platform.name)
+                    self._off_readings = 0
+                    self._emit_status()
+                    return
             return
         platform = self.settings.find_platform(name)
         if platform is None or self._app_mic_on(platform) is not False:
@@ -181,8 +221,13 @@ class Engine:
         self._off_readings += 1
         if self._off_readings >= _SYNC_OFF_READINGS:
             log.info("Dictation in %s was stopped in the app", name)
-            self._recording = None
+            self._set_recording(None)
             self._emit_status()
+
+    def _set_recording(self, name: str | None) -> None:
+        if name != self._recording:
+            self._recording_since = time.monotonic() if name else None
+        self._recording = name
 
     def _app_mic_on(self, platform: Platform) -> bool | None:
         """The app's real mic state, or None if the backend can't tell."""
@@ -210,16 +255,23 @@ class Engine:
         if self._recording:
             platform = settings.find_platform(self._recording)
             if platform is None or not platform.enabled:
-                self._recording = None
+                self._set_recording(None)
 
         if self._hotkeys:
             self._hotkeys.stop()
         self._hotkeys = HotkeyManager()
+        listening = self._listening
         for platform in settings.platforms:
-            if platform.enabled and platform.hotkey:
-                self._hotkeys.add(platform.hotkey, lambda name=platform.name: self._on_hotkey(self.toggle, name))
+            if not platform.enabled:
+                continue
+            name = platform.name
+            if platform.hotkey:
+                self._hotkeys.add(platform.hotkey, lambda name=name: self.toggle(name), when=listening)
+            if platform.show_hotkey:
+                self._hotkeys.add(platform.show_hotkey, lambda name=name: self.toggle_shown(name), when=listening)
         if settings.cancel_hotkey:
-            self._hotkeys.add(settings.cancel_hotkey, lambda: self._on_hotkey(self.cancel))
+            # Only while dictating, so a mouse button as the cancel hotkey keeps its job otherwise.
+            self._hotkeys.add(settings.cancel_hotkey, self.cancel, when=lambda: listening() and bool(self._recording))
         self._hotkeys.start()
 
         # Do slow one-time lookups now, so the first hotkey press is as fast as later ones.
@@ -230,9 +282,31 @@ class Engine:
                 except Exception:
                     log.debug("Warm-up failed for %s", platform.name, exc_info=True)
 
-    def _on_hotkey(self, action: Callable[..., None], *args: Any) -> None:
-        if not self._hotkeys_suspended:
-            action(*args)
+    def _listening(self) -> bool:
+        """Whether hotkeys act. If not, they're left alone: buttons and media keys keep their jobs.
+
+        Called on the input hook's thread.
+        """
+        return not self._paused and not self._hotkeys_suspended
+
+    # -------------------------------------------------------------- showing an app
+
+    def _toggle_shown(self, name: str) -> None:
+        platform = self.settings.find_platform(name)
+        if self._paused or platform is None or not platform.enabled:
+            return
+        shown = self._shown if self._shown and self._shown[0] == name else None
+        if self._backend.is_in_front(platform):
+            if shown is None:
+                log.info("%s is already in front", name)  # e.g. the user switched to it: nothing to go back to
+                return
+            self._shown = None
+            self._backend.hide(platform, shown[1])
+            log.info("Switched back from %s", name)
+            return
+        # Not shown, or the user has since moved to another window: show it from where they are now.
+        self._shown = (name, self._backend.show(platform))
+        log.info("Showing %s", name)
 
     def _toggle(self, name: str) -> None:
         if self._paused:
@@ -246,7 +320,7 @@ class Engine:
         elif mic_on != (self._recording == name):
             log.info("%s's mic is %s in the app; following the app", name, "on" if mic_on else "off")
             if self._recording == name:
-                self._recording = None  # stopped in the app: this press starts again
+                self._set_recording(None)  # stopped in the app: this press starts again
 
         if mic_on:
             if self._recording != name:  # started in the app, while another app may be ours
@@ -256,29 +330,29 @@ class Engine:
         # Only one app dictates at a time: stop the other one (without sending) first.
         self._stop_current(send=False)
         self._press(platform, [platform.mic_keys])
-        self._recording = name
+        self._set_recording(name)
         self._off_readings = 0
         log.info("Dictation started in %s", name)
         self._play(Cue.START)
 
-    def _stop_current(self, send: bool) -> None:
+    def _stop_current(self, send: bool, clear: bool = False) -> None:
         if not self._recording:
             return
         platform = self.settings.find_platform(self._recording)
         if platform is None:
-            self._recording = None
+            self._set_recording(None)
         else:
-            self._stop(platform, send)
+            self._stop(platform, send, clear)
 
-    def _stop(self, platform: Platform, send: bool) -> None:
+    def _stop(self, platform: Platform, send: bool, clear: bool = False) -> None:
         keys = [platform.mic_keys]
         submit = SUBMIT_COMBOS.get(platform.submit_key) if send else None
         if submit:
             keys.append(submit)
         # Clear the state first: even if pressing fails, the app is no longer "ours".
-        self._recording = None
-        self._press(platform, keys)
-        log.info("Dictation %s in %s", "sent" if send else "stopped", platform.name)
+        self._set_recording(None)
+        self._press(platform, keys, clear)
+        log.info("Dictation %s in %s", "sent" if send else "cancelled" if clear else "stopped", platform.name)
         self._play(Cue.SEND if send else Cue.CANCEL)
 
     def _set_paused(self, paused: bool) -> None:
@@ -292,10 +366,10 @@ class Engine:
         except ControlError as exc:
             on_result(False, str(exc))
 
-    def _press(self, platform: Platform, keys: list[str]) -> None:
+    def _press(self, platform: Platform, keys: list[str], clear: bool = False) -> None:
         started = time.perf_counter()
         self._last_press = time.monotonic()
-        timings = self._backend.press(platform, keys, max(0, self.settings.step_delay_ms) / 1000)
+        timings = self._backend.press(platform, keys, max(0, self.settings.step_delay_ms) / 1000, clear)
         if self._pressed_at is not None:
             queued = round((started - self._pressed_at) * 1000)
             self._pressed_at = None

@@ -52,12 +52,15 @@ The workflow checks that the tag matches the version, runs lint and tests, build
 | `src/voicerelay/hotkeys.py` | System-wide hotkeys (pynput; on macOS, the event tap below) |
 | `src/voicerelay/backends/windows.py` | Windows: find, focus and press keys in other apps' windows |
 | `src/voicerelay/backends/macos.py` | macOS: the same, as an untested skeleton |
-| `src/voicerelay/macos/` | Other macOS-only code: key codes, the event tap for hotkeys, permissions |
+| `src/voicerelay/macos/` | Other macOS-only code: key codes, the event tap for hotkeys, permissions, the label's panel |
 | `src/voicerelay/autostart.py` | Start at sign-in (Windows registry, macOS LaunchAgent) |
 | `src/voicerelay/config.py` | Settings model, defaults, app presets and JSON storage |
 | `src/voicerelay/settings_ui.py` | The Settings window (Tkinter) |
 | `src/voicerelay/hotkey_field.py` | The click-and-press hotkey recorder widget |
 | `src/voicerelay/tray.py` | Tray icon and menu |
+| `src/voicerelay/indicator.py` | The on-screen "Listening in ..." label |
+| `src/voicerelay/layered_window.py` | Windows: the see-through, click-through window the label is shown in |
+| `src/voicerelay/mic_level.py` | Reads Windows' mic level meter for the label's voice bars |
 | `src/voicerelay/icons.py` | The microphone icon, drawn in code |
 | `src/voicerelay/sounds.py` | Start, send, cancel and error beeps |
 | `packaging/build.py` | Builds the app and its downloads (PyInstaller); its macOS part is untested |
@@ -83,6 +86,10 @@ To check on a real Mac:
 - [ ] Claude comes to the front, gets its keys, and the previous app comes back (also when Claude was minimized or hidden)
 - [ ] Claude's mic shortcut on macOS (the default here is Windows' Ctrl + D)
 - [ ] The names of Claude's text box and mic button, and whether the mic's on/off state can be read (`TEXT_BOX_PRESETS`, `MIC_BUTTON_PRESETS`)
+- [ ] The tray icon and the listening label follow Claude's mic when dictation is started or stopped in Claude itself
+- [ ] The listening label shows above the Dock on the main display, also over full-screen apps, with a sharp timer on Retina screens, and never takes focus or clicks (it has no voice bars on macOS: reading the mic level there means opening the mic)
+- [ ] The show/hide hotkey brings Claude forward and puts it back, also when it was minimized or hidden
+- [ ] When Claude is minimized, a press shows the minimize animation (Windows hides it): find out whether that can be avoided
 - [ ] Starting at sign-in, and only one copy running at a time
 - [ ] Keyboard layouts other than US
 

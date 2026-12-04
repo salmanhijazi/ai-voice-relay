@@ -99,6 +99,8 @@ class Platform:
     submit_key: str = "enter"
     # One of AFTER_LABELS.
     after: str = "previous"
+    # Optional global hotkey that brings the app to the front (e.g. to pick a chat), and back.
+    show_hotkey: str = ""
     # Advanced, not shown in Settings: only use windows whose title contains this text.
     window_title: str = ""
     # Advanced, not shown in Settings: accessible name of the text box to focus
@@ -134,6 +136,8 @@ class Settings:
     # Stops dictation without sending; the text stays in the app's text box.
     cancel_hotkey: str = "<ctrl>+<alt>+x"
     sounds: bool = True
+    # A small "Listening in <app>" label on screen while dictating.
+    listening_indicator: bool = True
     # Pause between AI Voice Relay's own steps. Raise it if an app misses keys.
     step_delay_ms: int = 40
     platforms: list[Platform] = field(default_factory=default_platforms)

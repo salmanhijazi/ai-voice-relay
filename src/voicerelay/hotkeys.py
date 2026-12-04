@@ -4,6 +4,8 @@ Hotkeys use pynput's format: ``"<ctrl>+<alt>+1"``, ``"<f9>"``, ``"<ctrl>+<shift>
 plus ``<mouse3>`` for middle click and ``<mouse4>``/``<mouse5>`` for the side buttons
 (back and forward), alone or with modifiers: ``"<mouse5>"``, ``"<ctrl>+<mouse3>"``.
 Left and right click and scrolling can't be hotkeys: you need them for everything else.
+On Windows, volume and media keys can be hotkeys too, e.g. ``"<media_volume_mute>"``
+(a volume knob's press).
 
 Callbacks run on the operating system's input hooks. Windows silently removes
 low-level hooks that respond too slowly, so callbacks must return quickly; the
@@ -13,8 +15,11 @@ movement, so it's only installed when a hotkey uses a mouse button.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import logging
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +44,7 @@ _MODIFIER_ALIASES = {
 }
 _MODIFIERS = {_Key.ctrl, _Key.alt, _Key.shift, _Key.cmd}
 _WM_KEYDOWN, _WM_KEYUP, _WM_SYSKEYDOWN, _WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
+WIN32_KEY_DOWN = frozenset({_WM_KEYDOWN, _WM_SYSKEYDOWN})  # hook messages for a key press
 _WM_MBUTTONDOWN, _WM_MBUTTONUP = 0x207, 0x208
 _WM_XBUTTONDOWN, _WM_XBUTTONUP = 0x20B, 0x20C
 _MOUSE_DOWN = (_WM_MBUTTONDOWN, _WM_XBUTTONDOWN)
@@ -52,8 +58,81 @@ MOUSE_TOKENS = frozenset(_BUTTON_TOKENS.values())
 _XBUTTON_TOKENS = {1: "mouse4", 2: "mouse5"}  # high word of the hook's mouseData -> token
 
 
+# Windows virtual-key code of a modifier -> the modifier (both sides, and the side-less codes).
+_VK_MODIFIERS = {
+    0x10: _Key.shift,
+    0xA0: _Key.shift,
+    0xA1: _Key.shift,
+    0x11: _Key.ctrl,
+    0xA2: _Key.ctrl,
+    0xA3: _Key.ctrl,
+    0x12: _Key.alt,
+    0xA4: _Key.alt,
+    0xA5: _Key.alt,
+    0x5B: _Key.cmd,
+    0x5C: _Key.cmd,
+}
+# Windows virtual-key code of each volume and media key -> its pynput name. Used as
+# hotkeys they're hidden from other apps, so Volume Mute as a hotkey doesn't also mute.
+MEDIA_KEYS: dict[int, str] = (
+    {
+        _Key[name].value.vk: name
+        for name in (
+            "media_volume_mute",
+            "media_volume_down",
+            "media_volume_up",
+            "media_next",
+            "media_previous",
+            "media_play_pause",
+        )
+    }
+    if sys.platform == "win32"
+    else {}
+)
+
+
+# A held key repeats every few hundredths of a second, after a delay of at most a second.
+_REPEAT_GAP = 1.5
+_clock = time.monotonic
+_VK_MENU_MASK = 0xE8  # a key code no key has
+
+if sys.platform == "win32":
+    _user32 = ctypes.WinDLL("user32")  # private: pynput sets argtypes on the shared one
+    _user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, ctypes.c_ulong, ctypes.c_size_t]
+    _user32.keybd_event.restype = None
+
+
+def _mask_menu_key() -> None:
+    """Tap a key that does nothing, so that letting go of Alt or Win after a hidden press
+    doesn't open the window's menu or the Start menu, as a lone Alt or Win press would."""
+    _user32.keybd_event(_VK_MENU_MASK, 0, 0, 0)
+    _user32.keybd_event(_VK_MENU_MASK, 0, 2, 0)  # KEYEVENTF_KEYUP
+
+
+def _vk_token(vk: int) -> Any:
+    """The normalized key for a Windows virtual-key code."""
+    return _VK_MODIFIERS.get(vk) or ("vk", vk)
+
+
+@functools.cache
+def _vk_key_scan() -> Any:
+    import ctypes
+
+    # A private WinDLL instance: pynput sets argtypes on the shared ``ctypes.windll`` one.
+    function = ctypes.WinDLL("user32").VkKeyScanW
+    function.argtypes = [ctypes.c_wchar]
+    function.restype = ctypes.c_short
+    return function
+
+
+def _vk_of_char(char: str) -> int | None:
+    """Windows virtual-key code of the key that types ``char`` on the current layout."""
+    code = _vk_key_scan()(char)
+    return code & 0xFF if code != -1 else None
+
+
 def _normalize(key: Any) -> Any:
-    """Make keys comparable: left/right modifiers become one, letters ignore Ctrl and Shift."""
+    """Make keys comparable: left/right modifiers become one, other keys become key codes where possible."""
     if isinstance(key, keyboard.Key):
         key = _MODIFIER_ALIASES.get(key, key)
         if key in _MODIFIERS:
@@ -65,10 +144,12 @@ def _normalize(key: Any) -> Any:
         if sys.platform == "darwin":
             # Option changes the character (Option+1 types "¡"), so compare key codes only.
             return ("vk", KEY_CODES.get((key.char or "").lower()) if vk is None else vk)
-        # Windows reports Ctrl+C as the control character "\x03". Letters and digits
-        # have virtual-key codes equal to their ASCII codes, so use those instead.
-        if sys.platform == "win32" and vk is not None and (0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A):
-            return ("char", chr(vk).lower())
+        if sys.platform == "win32":
+            # The hook only knows key codes (with Ctrl held, "c" even arrives as "\x03").
+            if vk is None and key.char:
+                vk = _vk_of_char(key.char)
+            if vk is not None:
+                return _vk_token(vk)
         if key.char:
             return ("char", key.char.lower())
         return ("vk", vk)
@@ -104,64 +185,61 @@ def parse_hotkey(combo: str) -> frozenset[Any]:
     return parsed
 
 
-def _trigger_vk(combo: str) -> int | None:
-    """Windows virtual-key code of the hotkey's last (non-modifier) key."""
-    if sys.platform != "win32" or split_mouse_button(combo)[1]:
-        return None
-    key = keyboard.HotKey.parse(combo)[-1]
-    if isinstance(key, keyboard.Key):
-        return key.value.vk
-    if key.vk is not None:
-        return key.vk
-    if key.char:
-        import ctypes
-
-        # A private WinDLL instance: pynput sets argtypes on the shared ``ctypes.windll`` one.
-        vk_key_scan = ctypes.WinDLL("user32").VkKeyScanW
-        vk_key_scan.argtypes = [ctypes.c_wchar]
-        vk_key_scan.restype = ctypes.c_short
-        code = vk_key_scan(key.char)
-        return code & 0xFF if code != -1 else None
-    return None
-
-
 @dataclass
 class _Binding:
-    keys: frozenset[Any]  # keyboard keys only
+    keys: frozenset[Any]  # keyboard keys that must be down, the trigger included
+    trigger: Any  # the key, or ("mouse", button), whose press fires the hotkey
     callback: Callable[[], None]
-    trigger_vk: int | None
-    mouse_button: str | None = None  # "mouse4" / "mouse5" for mouse hotkeys
+    when: Callable[[], bool] | None  # fires only while this returns True
 
 
 class HotkeyManager:
     """Calls a function when a key combination is pressed anywhere on the system.
 
-    Each hotkey fires once per press, however long it is held. On Windows, the
-    auto-repeat of a held hotkey is swallowed, so holding Ctrl+Alt+S never types
-    "sss" into whatever window is in front. Likewise a mouse button used as a
-    hotkey is swallowed, so Mouse Button 5 doesn't also go forward in your browser.
+    A hotkey fires when its last key (or its mouse button) goes down while the
+    others are held, once per press however long it is held. If several hotkeys
+    match, only the most specific fires: Ctrl+Mouse 4 doesn't also fire Mouse 4's.
+    That last key or button is hidden from other apps, with its auto-repeat and its
+    release: the window in front never gets Ctrl+Alt+S (or "sss" while it's held),
+    Mouse Button 5 doesn't also go forward in your browser, and Volume Mute doesn't
+    also mute. The other keys, such as Ctrl and Alt, aren't hidden: they're already
+    down by then. On Windows all of this happens in the hook itself: only there can
+    an event be hidden, and only there is the order of events certain.
     """
 
     def __init__(self) -> None:
         self._bindings: list[_Binding] = []
         self._pressed: set[Any] = set()
-        self._active: set[int] = set()  # indexes of bindings currently held down
-        self._swallow_repeats: set[int] = set()  # trigger keys whose auto-repeat to drop
-        self._swallow_mouse_up: set[str] = set()  # buttons whose press was swallowed
+        # trigger of a hotkey that fired -> when its press (or latest auto-repeat) came,
+        # until its release
+        self._held: dict[Any, float] = {}
         self._listener: keyboard.Listener | None = None
         self._mouse_listener: mouse.Listener | None = None
         self._tap: Any = None  # macOS only
 
-    def add(self, combo: str, callback: Callable[[], None]) -> bool:
-        """Register a hotkey. Returns False (and logs why) if the combo is invalid."""
+    def add(
+        self,
+        combo: str,
+        callback: Callable[[], None],
+        *,
+        when: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Register a hotkey. ``when``, if given, is asked on each press whether to fire.
+
+        Returns False (and logs why) if the combo is invalid.
+        """
         try:
             keys = parse_hotkey(combo)
-            trigger_vk = _trigger_vk(combo)
-            button = split_mouse_button(combo)[1]
+            key_part, button = split_mouse_button(combo)
+            if button:
+                trigger = ("mouse", button)
+                keys -= {trigger}
+            else:
+                trigger = _normalize(keyboard.HotKey.parse(key_part)[-1])
         except ValueError as exc:
             log.error("Invalid hotkey %r: %s", combo, exc)
             return False
-        self._bindings.append(_Binding(keys - {("mouse", button)}, callback, trigger_vk, button))
+        self._bindings.append(_Binding(keys, trigger, callback, when))
         return True
 
     def start(self) -> None:
@@ -178,7 +256,7 @@ class HotkeyManager:
         self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release, **options)
         self._listener.daemon = True
         self._listener.start()
-        if any(b.mouse_button for b in self._bindings):
+        if any(isinstance(b.trigger, tuple) and b.trigger[0] == "mouse" for b in self._bindings):
             # On Windows the filter does all the work, as only it can swallow the click.
             mouse_options = {"win32_event_filter": self._win32_mouse_filter} if win32 else {"on_click": self._on_click}
             self._mouse_listener = mouse.Listener(**mouse_options)
@@ -191,21 +269,15 @@ class HotkeyManager:
                 listener.stop()
         self._listener = self._mouse_listener = self._tap = None
         self._pressed.clear()
-        self._active.clear()
-        self._swallow_repeats.clear()
-        self._swallow_mouse_up.clear()
+        self._held.clear()
 
     def mouse_button_down(self, button: str) -> bool:
-        """Fire the hotkeys using this mouse button and the held keys. Returns True if any fired."""
-        fired = False
-        for binding in self._bindings:
-            if binding.mouse_button == button and binding.keys <= self._pressed:
-                fired = True
-                try:
-                    binding.callback()
-                except Exception:
-                    log.exception("Hotkey callback failed")
-        return fired
+        """Fire the hotkeys using this mouse button and the held keys. Returns True to hide the press."""
+        return self._down(("mouse", button))
+
+    def mouse_button_up(self, button: str) -> bool:
+        """Returns True if this button's press was hidden, so its release is hidden too."""
+        return self._up(("mouse", button))
 
     def _win32_mouse_filter(self, msg: int, data: Any) -> bool:
         if msg not in _MOUSE_DOWN and msg not in _MOUSE_UP:
@@ -214,56 +286,49 @@ class HotkeyManager:
         button = "mouse3" if middle else _XBUTTON_TOKENS.get(data.mouseData >> 16)
         if button is None or self._mouse_listener is None:
             return True
-        if msg in _MOUSE_DOWN:
-            if self.mouse_button_down(button):
-                self._swallow_mouse_up.add(button)
-                self._mouse_listener.suppress_event()  # the app under the cursor never sees it
-        elif button in self._swallow_mouse_up:
-            self._swallow_mouse_up.discard(button)
-            self._mouse_listener.suppress_event()
-        return True
+        fires = msg in _MOUSE_DOWN and ("mouse", button) not in self._held
+        hide = self.mouse_button_down(button) if msg in _MOUSE_DOWN else self.mouse_button_up(button)
+        if hide:
+            if fires:
+                self._mask_menu()
+            self._mouse_listener.suppress_event()  # raises: the app under the cursor never sees it
+        return False  # handled; the listener has no callbacks to call
 
     def _on_click(self, _x: int, _y: int, button: Any, pressed: bool, *_: Any) -> None:
         token = mouse_token(button)
-        if token and pressed:
-            self.mouse_button_down(token)
+        if token:
+            self.mouse_button_down(token) if pressed else self.mouse_button_up(token)
 
     def on_mac_event(self, kind: str, code: Any, pressed: bool, modifiers: set[str]) -> bool:
         """Handle an event from the macOS event tap. Returns True to hide it from other apps."""
         # Every event says which modifiers are held, so there's no need to track them.
         held = {key for key in self._pressed if isinstance(key, tuple)}
         self._pressed = held | {keyboard.Key[name] for name in modifiers}
-        self._forget_released()
         if kind == "mouse":
-            if pressed:
-                if not self.mouse_button_down(code):
-                    return False
-                self._swallow_mouse_up.add(code)
-                return True
-            swallow = code in self._swallow_mouse_up
-            self._swallow_mouse_up.discard(code)
-            return swallow
+            return self.mouse_button_down(code) if pressed else self.mouse_button_up(code)
         if kind == "key":
-            if not pressed:
-                self._key_up(("vk", code))
-                swallow = code in self._swallow_repeats
-                self._swallow_repeats.discard(code)
-                return swallow
-            if code in self._swallow_repeats:
-                return True  # auto-repeat of a held hotkey
-            if self._key_down(("vk", code)):
-                self._swallow_repeats.add(code)
-                return True
+            return self._key_down(("vk", code)) if pressed else self._key_up(("vk", code))
         return False
 
     def _win32_filter(self, msg: int, data: Any) -> bool:
-        vk = data.vkCode
-        if vk in self._swallow_repeats:
-            if msg in (_WM_KEYUP, _WM_SYSKEYUP):
-                self._swallow_repeats.discard(vk)
-            elif msg in (_WM_KEYDOWN, _WM_SYSKEYDOWN) and self._listener is not None:
-                self._listener.suppress_event()  # this repeat never reaches any app
-        return True
+        key = _vk_token(data.vkCode)
+        fires = msg in WIN32_KEY_DOWN and key not in self._held
+        if msg in WIN32_KEY_DOWN:
+            hide = self._key_down(key)
+        elif msg in (_WM_KEYUP, _WM_SYSKEYUP):
+            hide = self._key_up(key)
+        else:
+            return False
+        if hide and self._listener is not None:
+            if fires:
+                self._mask_menu()
+            self._listener.suppress_event()  # raises: no app ever sees this key event
+        return False  # handled; pynput needn't report it again
+
+    def _mask_menu(self) -> None:
+        """After hiding a hotkey's press: see ``_mask_menu_key``."""
+        if _Key.alt in self._pressed or _Key.cmd in self._pressed:
+            _mask_menu_key()
 
     def _on_press(self, key: Any, *_: Any) -> None:
         if key is not None:
@@ -274,26 +339,45 @@ class HotkeyManager:
             self._key_up(_normalize(key))
 
     def _key_down(self, key: Any) -> bool:
-        """Returns True if a hotkey fired."""
-        fired = False
+        """Returns True to hide the key press from other apps."""
         self._pressed.add(key)
-        for index, binding in enumerate(self._bindings):
-            if binding.mouse_button:
-                continue  # fired by mouse_button_down
-            if index not in self._active and binding.keys <= self._pressed:
-                fired = True
-                self._active.add(index)
-                if binding.trigger_vk is not None:
-                    self._swallow_repeats.add(binding.trigger_vk)
+        return self._down(key)
+
+    def _key_up(self, key: Any) -> bool:
+        """Returns True to hide the key release from other apps."""
+        self._pressed.discard(key)
+        return self._up(key)
+
+    def _down(self, trigger: Any) -> bool:
+        """Fire the hotkeys this key or button completes. Returns True if one fired, to hide it."""
+        now = _clock()
+        held_since = self._held.get(trigger)
+        if held_since is not None:
+            # Timed, as nothing else tells a repeat apart from a new press after a missed
+            # release (e.g. while the lock screen was up): a hidden press never counts as
+            # down in Windows, and AI Voice Relay's own Ctrl/Alt key-ups (see the backend)
+            # make the hotkey's other keys look released while they're still held.
+            if now - held_since < _REPEAT_GAP:
+                self._held[trigger] = now
+                return True  # auto-repeat of a held hotkey
+            del self._held[trigger]
+        matches = [
+            b
+            for b in self._bindings
+            if b.trigger == trigger and b.keys <= self._pressed and (b.when is None or b.when())
+        ]
+        if not matches:
+            return False
+        most_keys = max(len(b.keys) for b in matches)
+        self._held[trigger] = now
+        for binding in matches:
+            if len(binding.keys) == most_keys:
                 try:
                     binding.callback()
                 except Exception:
                     log.exception("Hotkey callback failed")
-        return fired
+        return True
 
-    def _key_up(self, key: Any) -> None:
-        self._pressed.discard(key)
-        self._forget_released()
-
-    def _forget_released(self) -> None:
-        self._active = {i for i in self._active if self._bindings[i].keys <= self._pressed}
+    def _up(self, trigger: Any) -> bool:
+        """Returns True if the trigger's press was hidden, so its release is hidden too."""
+        return self._held.pop(trigger, None) is not None

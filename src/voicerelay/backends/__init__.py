@@ -7,7 +7,7 @@ returns the one for the current OS.
 from __future__ import annotations
 
 import sys
-from typing import Protocol
+from typing import Any, Protocol
 
 from voicerelay.config import Platform
 
@@ -20,11 +20,27 @@ class ControlError(Exception):
 
 
 class Backend(Protocol):
-    def press(self, platform: Platform, keys: list[str], step_delay: float) -> dict[str, int]:
+    def press(self, platform: Platform, keys: list[str], step_delay: float, clear: bool = False) -> dict[str, int]:
         """Bring the app forward, press each key combo in order, then apply ``platform.after``.
+
+        If the app is already in front, just press the keys: no switching at all.
+        With ``clear``, then empty the app's text box (select all, delete), but only if
+        the box was found and focused, so the keys can never land in some other control.
 
         Returns how long each step took, in milliseconds, for the log.
         """
+        ...
+
+    def show(self, platform: Platform) -> Any:
+        """Bring the app forward and leave it there. Returns what :meth:`hide` needs to undo it."""
+        ...
+
+    def is_in_front(self, platform: Platform) -> bool:
+        """Whether one of the app's windows is the one in front."""
+        ...
+
+    def hide(self, platform: Platform, shown: Any) -> None:
+        """Switch back to the window that was in front before :meth:`show` (minimizing the app again if it was)."""
         ...
 
     def test(self, platform: Platform) -> str:

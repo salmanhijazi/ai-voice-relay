@@ -1,9 +1,9 @@
 """A Tk widget that records a key combination: click it, press the keys, done.
 
 It can also record middle click and the mouse's side buttons (Mouse Button 4
-and 5). Tk doesn't report the side buttons on Windows, so while recording, a
-short-lived pynput mouse listener watches for these and hands them to Tk
-through a queue.
+and 5), and on Windows the volume and media keys (e.g. a volume knob). Tk
+doesn't report those, so while recording, short-lived pynput listeners watch
+for them and hand them to Tk through a queue.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from collections.abc import Callable
 from tkinter import ttk
 from typing import Any
 
+from voicerelay.hotkeys import MEDIA_KEYS, WIN32_KEY_DOWN
 from voicerelay.macos.keys import KEY_NAMES
 
 # Tk keysym of a modifier -> pynput modifier name.
@@ -89,6 +90,14 @@ _PROMPT = "Press the keys... (Esc to cancel)"
 _PROMPT_MOUSE = "Press keys or a mouse button..."
 _NEED_MODIFIER = f"Add Ctrl, {_MODIFIER_LABELS['alt']}, Shift or {_MODIFIER_LABELS['cmd']}... (Esc to cancel)"
 _MOUSE_LABELS = {"mouse3": "Middle Click", "mouse4": "Mouse Button 4", "mouse5": "Mouse Button 5"}
+_KEY_LABELS = _MOUSE_LABELS | {
+    "media_volume_mute": "Volume Mute",
+    "media_volume_down": "Volume Down",
+    "media_volume_up": "Volume Up",
+    "media_next": "Next Track",
+    "media_previous": "Previous Track",
+    "media_play_pause": "Play/Pause",
+}
 
 
 def key_token(keysym: str, keycode: int) -> str | None:
@@ -128,8 +137,8 @@ def format_hotkey(combo: str) -> str:
         name = token.strip().strip("<>")
         if name in _MODIFIER_LABELS:
             parts.append(_MODIFIER_LABELS[name])
-        elif name in _MOUSE_LABELS:
-            parts.append(_MOUSE_LABELS[name])
+        elif name in _KEY_LABELS:
+            parts.append(_KEY_LABELS[name])
         elif _FUNCTION_KEY.fullmatch(name):
             parts.append(name.upper())
         elif token.startswith("<"):
@@ -163,14 +172,36 @@ def _mouse_button_listener(on_token: Callable[[str], None]) -> Any:
     return mouse.Listener(on_click=on_click)  # a daemon thread
 
 
+def _media_key_listener(on_token: Callable[[str], None]) -> Any:
+    """A listener, not yet started, that reports volume and media keys and keeps them from acting.
+
+    Windows only: elsewhere these keys can't be hotkeys yet.
+    """
+    from pynput import keyboard
+
+    listener: keyboard.Listener
+
+    def event_filter(msg: int, data: Any) -> bool:
+        name = MEDIA_KEYS.get(data.vkCode)
+        if name:
+            if msg in WIN32_KEY_DOWN:
+                on_token(name)
+            listener.suppress_event()  # don't change the volume while recording
+        return False
+
+    listener = keyboard.Listener(win32_event_filter=event_filter)  # a daemon thread
+    return listener
+
+
 class HotkeyField(ttk.Frame):
     """Click the field, press a key combination, and it's set. Esc cancels; Backspace clears.
 
     ``variable`` holds the combo in pynput format, e.g. ``"<ctrl>+<alt>+1"``.
     With ``require_modifier`` (the default), bare keys such as ``A`` are rejected,
     since they'd fire while typing; function keys are always allowed.
-    With ``allow_mouse``, middle click and Mouse Button 4 and 5 can be recorded
-    too (alone or with modifiers). Leave it off for shortcuts AI Voice Relay types into an app.
+    With ``allow_mouse``, middle click, Mouse Button 4 and 5 and (on Windows) the volume
+    and media keys can be recorded too, alone or with modifiers. Leave it off for
+    shortcuts AI Voice Relay types into an app.
     """
 
     def __init__(
@@ -188,8 +219,8 @@ class HotkeyField(ttk.Frame):
         self._display = tk.StringVar()
         self._held: set[str] = set()
         self._recording = False
-        self._mouse_listener: Any = None
-        self._mouse_clicks: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._listeners: list[Any] = []  # watch mouse buttons and media keys while recording, which Tk misses
+        self._extra_inputs: queue.SimpleQueue[str] = queue.SimpleQueue()
 
         self.entry = ttk.Entry(self, textvariable=self._display, width=width, state="readonly", cursor="hand2")
         self.entry.pack(side="left", fill="x", expand=True)
@@ -199,7 +230,7 @@ class HotkeyField(ttk.Frame):
         self.entry.bind("<KeyPress>", self._on_press)
         self.entry.bind("<KeyRelease>", self._on_release)
         self.entry.bind("<FocusOut>", lambda _event: self._stop())
-        self.entry.bind("<Destroy>", lambda _event: self._stop_watching_mouse())
+        self.entry.bind("<Destroy>", lambda _event: self._stop_watching_extras())
         variable.trace_add("write", lambda *_: self._show_value())
         self._show_value()
 
@@ -224,47 +255,50 @@ class HotkeyField(ttk.Frame):
         self._display.set(self._prompt())
         self.entry.focus_set()
         if self.allow_mouse:
-            self._watch_mouse()
+            self._watch_extras()
         return "break"  # stop Tk's default handling (text selection, menu keys)
 
     def _stop(self) -> None:
         self._recording = False
         self._held.clear()
-        self._stop_watching_mouse()
+        self._stop_watching_extras()
         self._show_value()
 
     def _set(self, combo: str) -> None:
         self._recording = False
         self._held.clear()
-        self._stop_watching_mouse()
+        self._stop_watching_extras()
         self.variable.set(combo)
 
-    # Mouse buttons: pynput reports them on its own thread; Tk polls the queue.
+    # Mouse buttons and media keys: pynput reports them on its own threads; Tk polls the queue.
 
-    def _watch_mouse(self) -> None:
-        if self._mouse_listener is not None:
+    def _watch_extras(self) -> None:
+        if self._listeners:
             return
-        self._mouse_listener = _mouse_button_listener(self._mouse_clicks.put)
-        self._mouse_listener.start()
-        self._poll_mouse()
+        self._listeners = [_mouse_button_listener(self._extra_inputs.put)]
+        if sys.platform == "win32":
+            self._listeners.append(_media_key_listener(self._extra_inputs.put))
+        for listener in self._listeners:
+            listener.start()
+        self._poll_extras()
 
-    def _poll_mouse(self) -> None:
-        if not self._recording or self._mouse_listener is None:
+    def _poll_extras(self) -> None:
+        if not self._recording or not self._listeners:
             return
         try:
-            token = self._mouse_clicks.get_nowait()
+            token = self._extra_inputs.get_nowait()
         except queue.Empty:
-            self.after(30, self._poll_mouse)
+            self.after(30, self._poll_extras)
             return
         modifiers = [m for m in _MODIFIER_ORDER if m in self._held]
         self._set("+".join([f"<{m}>" for m in modifiers] + [f"<{token}>"]))
 
-    def _stop_watching_mouse(self) -> None:
-        if self._mouse_listener is not None:
-            self._mouse_listener.stop()
-            self._mouse_listener = None
-        while not self._mouse_clicks.empty():
-            self._mouse_clicks.get_nowait()
+    def _stop_watching_extras(self) -> None:
+        for listener in self._listeners:
+            listener.stop()
+        self._listeners = []
+        while not self._extra_inputs.empty():
+            self._extra_inputs.get_nowait()
 
     def _on_press(self, event: tk.Event) -> str:
         if not self._recording:

@@ -37,6 +37,9 @@ log = logging.getLogger(__name__)
 _TEXT_ROLES = {"AXTextArea", "AXTextField"}
 _BUTTON_ROLES = {"AXButton", "AXCheckBox"}
 _MAX_ELEMENTS = 5000  # give up searching an app after this many controls
+_MIC_SEARCH_SECONDS = 0.2  # the mic check runs every second or two, so it must be quick
+# Empties the focused text box: select all, then delete. Cmd+Z in the app brings the text back.
+_CLEAR_COMBOS = ("<cmd>+a", "<backspace>")
 
 
 # ---------------------------------------------------------------------- Accessibility API
@@ -51,11 +54,12 @@ def _set(element: Any, attribute: str, value: Any) -> bool:
     return AX.AXUIElementSetAttributeValue(element, attribute, value) == 0
 
 
-def _find(root: Any, roles: set[str], names: tuple[str, ...]) -> Any | None:
+def _find(root: Any, roles: set[str], names: tuple[str, ...], time_limit: float = 2.0) -> Any | None:
     """The first control with one of these roles and names, searching level by level."""
     queue = deque([root])
+    deadline = time.monotonic() + time_limit
     for _ in range(_MAX_ELEMENTS):
-        if not queue:
+        if not queue or time.monotonic() > deadline:
             return None
         element = queue.popleft()
         if _get(element, "AXRole") in roles and any(_get(element, a) in names for a in ("AXDescription", "AXTitle")):
@@ -110,9 +114,6 @@ def _tap(combo: str) -> None:
 
 
 class MacBackend:
-    def __init__(self) -> None:
-        self._mic_buttons: dict[int, Any] = {}  # process id -> mic button last found
-
     def list_apps(self) -> list[tuple[str, str]]:
         return [(app.localizedName() or "", app.bundleIdentifier() or "") for app in _running_apps()]
 
@@ -123,12 +124,9 @@ class MacBackend:
         app = _find_app(platform)
         if app is None:
             return None
-        pid = app.processIdentifier()
-        state = self._state(self._mic_buttons.get(pid))
-        if state is None:  # not found yet, or the app replaced the button
-            self._mic_buttons[pid] = _find(_ax_app(app), _BUTTON_ROLES, names)
-            state = self._state(self._mic_buttons[pid])
-        return state
+        # Searched afresh every time, as on Windows: Claude swaps in a new "Stop dictation"
+        # button while dictating, and an old one, if remembered, may keep reading "off".
+        return self._state(_find(_ax_app(app), _BUTTON_ROLES, names, _MIC_SEARCH_SECONDS))
 
     @staticmethod
     def _state(button: Any | None) -> bool | None:
@@ -158,7 +156,29 @@ class MacBackend:
             return f"Found {platform.name} and focused its text box. The cursor should be blinking in it."
         return f"Found {platform.name}, but not its text box. The mic shortcut may still work."
 
-    def press(self, platform: Platform, keys: list[str], step_delay: float) -> dict[str, int]:
+    def show(self, platform: Platform) -> tuple[Any, bool, list[Any]]:
+        app, ax_app = self._open(platform)
+        previous = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        was_hidden = bool(app.isHidden())
+        if was_hidden:
+            app.unhide()
+        minimized = self._restore_windows(ax_app)
+        if not _bring_to_front(ax_app):
+            self._go_back(app, previous, was_hidden, minimized)
+            raise ControlError(f"macOS wouldn't let AI Voice Relay switch to {platform.name}.")
+        return previous, was_hidden, minimized
+
+    def is_in_front(self, platform: Platform) -> bool:
+        app = _find_app(platform)
+        front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        return app is not None and front is not None and front.processIdentifier() == app.processIdentifier()
+
+    def hide(self, platform: Platform, shown: Any) -> None:
+        app = _find_app(platform)
+        if app is not None:
+            self._go_back(app, *shown)
+
+    def press(self, platform: Platform, keys: list[str], step_delay: float, clear: bool = False) -> dict[str, int]:
         timings: dict[str, int] = {}
 
         def timed(step: str, action: Callable[[], Any]) -> Any:
@@ -169,6 +189,7 @@ class MacBackend:
 
         app, ax_app = timed("find", lambda: self._open(platform))
         previous = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        in_front = previous is not None and previous.processIdentifier() == app.processIdentifier()
         was_hidden = bool(app.isHidden())
         if was_hidden:
             app.unhide()
@@ -176,16 +197,19 @@ class MacBackend:
         try:
             if not timed("focus", lambda: _bring_to_front(ax_app)):
                 raise ControlError(f"macOS wouldn't let AI Voice Relay switch to {platform.name}.")
-            if platform.input_name:
-                timed("textbox", lambda: self._focus_text_box(ax_app, platform.input_name))
-            for combo in filter(None, keys):
+            in_text_box = bool(platform.input_name) and timed(
+                "textbox", lambda: self._focus_text_box(ax_app, platform.input_name)
+            )
+            if clear and not in_text_box:
+                log.info("%s: text box not found, so its text is left as it is", platform.name)
+            for combo in [*filter(None, keys), *(_CLEAR_COMBOS if clear and in_text_box else ())]:
                 time.sleep(step_delay)
                 _tap(combo)
         finally:
             time.sleep(step_delay)
             if platform.after == "minimize":
                 minimized = list(_get(ax_app, "AXWindows") or ())
-            if platform.after != "stay":
+            if platform.after != "stay" and not in_front:  # already in the app: switch nothing
                 self._go_back(app, previous, was_hidden, minimized)
         return timings
 

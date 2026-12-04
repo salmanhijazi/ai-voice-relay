@@ -27,8 +27,9 @@ from typing import IO
 
 from voicerelay import __version__
 from voicerelay.config import Platform, Settings, config_dir, config_path, load_settings, log_path, save_settings
-from voicerelay.engine import Engine, TestCallback
+from voicerelay.engine import Engine, Status, TestCallback
 from voicerelay.icons import apply_window_icon, set_app_identity
+from voicerelay.indicator import ListeningIndicator
 from voicerelay.settings_ui import SettingsWindow
 from voicerelay.tray import Tray
 
@@ -59,10 +60,11 @@ class App:
 
         self.engine = Engine(
             self.settings,
-            on_status=lambda status: self.call_in_ui(lambda: self.tray.update(status)),
+            on_status=lambda status: self.call_in_ui(lambda: self._show_status(status)),
             on_notice=lambda title, message: self.tray.notify(title, message),
         )
         self.tray = Tray(self)
+        self.indicator = ListeningIndicator(schedule=self.root.after)
 
     def run(self) -> None:
         log.info("AI Voice Relay %s starting. Config: %s", __version__, config_path())
@@ -89,6 +91,10 @@ class App:
             except Exception:
                 log.exception("UI callback failed")
         self.root.after(_UI_POLL_MS, self._process_ui_queue)
+
+    def _show_status(self, status: Status) -> None:
+        self.tray.update(status)
+        self.indicator.update(status, self.settings.listening_indicator)
 
     def _on_tk_error(self, exc_type: type[BaseException], exc: BaseException, tb: TracebackType | None) -> None:
         log.error("Error in the Settings window", exc_info=(exc_type, exc, tb))
@@ -121,6 +127,10 @@ class App:
     def quit(self) -> None:
         log.info("Quitting")
         self.engine.stop()
+        try:
+            self.indicator.close()
+        except Exception:
+            log.exception("Could not close the listening label")  # quit anyway
         self.tray.stop()
         self.root.quit()
 
@@ -128,6 +138,7 @@ class App:
         self.settings = settings
         save_settings(settings)
         self.engine.apply_settings(settings)
+        self.indicator.update(self.engine.status(), settings.listening_indicator)
 
     def _run_test(self, platform: Platform, on_result: TestCallback) -> None:
         # The engine reports from its worker thread; hop back to Tk before touching widgets.

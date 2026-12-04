@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageGrab
 from voicerelay.config import Settings
 from voicerelay.engine import State
 from voicerelay.icons import apply_window_icon, draw_icon, set_app_identity
+from voicerelay.indicator import render_label
 from voicerelay.settings_ui import SettingsWindow
 
 IMAGES = Path(__file__).resolve().parent / "images"
@@ -79,12 +80,19 @@ def draw_tray_states(path: Path) -> None:
     image.save(path)
 
 
+def draw_listening_label(path: Path) -> None:
+    """The on-screen label mid-sentence, at 200% so it stays sharp on high-DPI screens."""
+    levels = [0.15, 0.45, 0.8, 0.55, 0.3, 0.7, 1.0, 0.6, 0.35]
+    render_label("Listening in Claude", 2.0, 42, levels).save(path)
+
+
 def main() -> None:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
     set_app_identity()
     IMAGES.mkdir(parents=True, exist_ok=True)
     capture_settings_window(IMAGES / "settings.png")
     draw_tray_states(IMAGES / "tray-states.png")
+    draw_listening_label(IMAGES / "listening-label.png")
     print(f"Wrote images to {IMAGES}")
 
 
