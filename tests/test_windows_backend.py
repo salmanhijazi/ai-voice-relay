@@ -175,3 +175,29 @@ def test_a_visible_window_is_left_alone_at_start(windows, layered):
     layered.alpha = 200  # the app's own choice
     windows._undo_interrupted_trip(APP)
     assert layered.alpha == 200
+
+
+@pytest.mark.parametrize(
+    ("buttons", "expected"),
+    [
+        ({"Dictate": 0}, False),
+        ({"Press and hold to record": 1}, True),  # what older versions of Claude show
+        ({"Stop dictation": 2}, True),  # 2: Windows' answer for a button that has no on/off state
+        ({"Dictate": 0, "Stop dictation": 0}, True),  # another pane's idle button doesn't count
+        ({"Dictate": 2}, None),  # no on/off state: can't tell, which isn't the same as off
+        ({}, None),
+    ],
+)
+def test_reads_claudes_mic_button(windows, buttons, expected):
+    class Button:
+        def __init__(self, state):
+            self.state = state
+
+        def GetCurrentPropertyValue(self, _property):
+            return self.state
+
+    accessibility = windows._Accessibility()
+    accessibility._buttons = lambda hwnd, names: [
+        (name, windows._toggle_state(Button(state))) for name, state in buttons.items() if name in names
+    ]
+    assert accessibility.mic_is_on(APP, windows.MIC_BUTTON_PRESETS["claude"]) is expected

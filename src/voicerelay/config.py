@@ -54,11 +54,20 @@ TEXT_BOX_PRESETS = {
     "claude": "Prompt",
 }
 
-# Accessible names of the mic button in apps we know (process name -> names it can have).
-# AI Voice Relay reads the button's on/off state to know whether the app is really
-# dictating, e.g. when the user started or stopped the mic inside the app itself.
+
+@dataclass(frozen=True)
+class MicButton:
+    """Accessible names of an app's mic button. Include old names: apps rename them."""
+
+    stop: tuple[str, ...]  # shown only while dictating: finding one means the mic is on
+    start: tuple[str, ...]  # shown otherwise: its on/off state is read, if it has one
+
+
+# The mic button of apps we know (process name -> its names). AI Voice Relay looks for it to
+# know whether the app is really dictating, e.g. when the user started or stopped the mic
+# inside the app itself.
 MIC_BUTTON_PRESETS = {
-    "claude": ("Press and hold to record", "Stop dictation"),
+    "claude": MicButton(stop=("Stop dictation",), start=("Dictate", "Press and hold to record")),
 }
 
 

@@ -118,15 +118,18 @@ class MacBackend:
         return [(app.localizedName() or "", app.bundleIdentifier() or "") for app in _running_apps()]
 
     def is_recording(self, platform: Platform) -> bool | None:
-        names = MIC_BUTTON_PRESETS.get(platform.process_name.strip().lower())
-        if not names or not has_accessibility():
+        button = MIC_BUTTON_PRESETS.get(platform.process_name.strip().lower())
+        if not button or not has_accessibility():
             return None
         app = _find_app(platform)
         if app is None:
             return None
         # Searched afresh every time, as on Windows: Claude swaps in a new "Stop dictation"
         # button while dictating, and an old one, if remembered, may keep reading "off".
-        return self._state(_find(_ax_app(app), _BUTTON_ROLES, names, _MIC_SEARCH_SECONDS))
+        ax_app = _ax_app(app)
+        if _find(ax_app, _BUTTON_ROLES, button.stop, _MIC_SEARCH_SECONDS) is not None:
+            return True
+        return self._state(_find(ax_app, _BUTTON_ROLES, button.start, _MIC_SEARCH_SECONDS))
 
     @staticmethod
     def _state(button: Any | None) -> bool | None:

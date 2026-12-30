@@ -41,7 +41,7 @@ import win32process
 from pynput import keyboard
 
 from voicerelay.backends import ControlError, not_open_error
-from voicerelay.config import MIC_BUTTON_PRESETS, Platform
+from voicerelay.config import MIC_BUTTON_PRESETS, MicButton, Platform
 
 log = logging.getLogger(__name__)
 
@@ -375,17 +375,22 @@ class _Accessibility:
             self._local.module = uiautomation
         return self._local.client, self._local.module
 
-    def _find(self, hwnd: int, control_type: str, names: tuple[str, ...], timeout: float) -> Any | None:
-        """The first control of this type whose name is one of ``names``."""
+    def _condition(self, control_type: str, names: tuple[str, ...]) -> Any:
+        """Matches controls of this type whose name is one of ``names``."""
         client, uia = self._client()
         name_conditions = [client.CreatePropertyCondition(uia.PropertyId.NameProperty, n) for n in names]
         name_condition = name_conditions[0]
         for other in name_conditions[1:]:
             name_condition = client.CreateOrCondition(name_condition, other)
-        condition = client.CreateAndCondition(
+        return client.CreateAndCondition(
             client.CreatePropertyCondition(uia.PropertyId.ControlTypeProperty, getattr(uia.ControlType, control_type)),
             name_condition,
         )
+
+    def _find(self, hwnd: int, control_type: str, names: tuple[str, ...], timeout: float) -> Any | None:
+        """The first control of this type whose name is one of ``names``."""
+        client, _uia = self._client()
+        condition = self._condition(control_type, names)
         deadline = time.monotonic() + timeout
         while True:
             element = client.ElementFromHandle(hwnd).FindFirst(_UIA_TREE_SCOPE_DESCENDANTS, condition)
@@ -406,15 +411,25 @@ class _Accessibility:
         element.SetFocus()
         return True
 
-    def mic_is_on(self, hwnd: int, names: tuple[str, ...]) -> bool | None:
-        """Whether the mic button is switched on, or None if it can't be found.
+    def mic_is_on(self, hwnd: int, button: MicButton) -> bool | None:
+        """Whether the app is dictating, or None if that can't be told.
 
-        Searched afresh every time (about 40 ms): Claude swaps in a new "Stop
-        dictation" button while dictating, and the old one, if remembered, keeps
-        reading "off".
+        Searched afresh every time: Claude swaps in a new "Stop dictation" button while
+        dictating, and the old one, if remembered, keeps reading "off". All matches count,
+        not just the first, as another pane may show its own idle mic button.
         """
-        element = self._find(hwnd, "ButtonControl", names, timeout=0.0)
-        return _toggle_state(element) if element else None
+        states = [
+            True if name in button.stop else state for name, state in self._buttons(hwnd, button.stop + button.start)
+        ]
+        return True if True in states else False if False in states else None
+
+    def _buttons(self, hwnd: int, names: tuple[str, ...]) -> list[tuple[str, bool | None]]:
+        """The name and on/off state of every button with one of these names."""
+        client, _uia = self._client()
+        condition = self._condition("ButtonControl", names)
+        found = client.ElementFromHandle(hwnd).FindAll(_UIA_TREE_SCOPE_DESCENDANTS, condition)
+        elements = [found.GetElement(i) for i in range(found.Length)]
+        return [(element.CurrentName, _toggle_state(element)) for element in elements]
 
 
 def _toggle_state(element: Any) -> bool | None:
@@ -422,7 +437,7 @@ def _toggle_state(element: Any) -> bool | None:
         value = element.GetCurrentPropertyValue(_UIA_TOGGLE_STATE_PROPERTY)
     except Exception:  # COMError: the element no longer exists
         return None
-    return value == 1 if isinstance(value, int) else None  # anything else: not a toggle button
+    return {0: False, 1: True}.get(value)  # anything else, such as 2: not an on/off button
 
 
 # ---------------------------------------------------------------------- backend
@@ -445,11 +460,11 @@ class WindowsBackend:
         return [(_process_name(pid, names), title) for _hwnd, pid, title in _top_level_windows()]
 
     def is_recording(self, platform: Platform) -> bool | None:
-        names = MIC_BUTTON_PRESETS.get(_strip_exe(platform.process_name))
-        if not names:
+        button = MIC_BUTTON_PRESETS.get(_strip_exe(platform.process_name))
+        if not button:
             return None
         hwnd = find_window(platform)
-        return self._ui.mic_is_on(hwnd, names) if hwnd else None
+        return self._ui.mic_is_on(hwnd, button) if hwnd else None
 
     def warm(self, platform: Platform) -> None:
         """Get the app to build its accessibility tree now rather than on the first press."""
